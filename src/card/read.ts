@@ -56,7 +56,8 @@ async function readPng(bytes: Uint8Array): Promise<ReadResult> {
   const v3Chunk = findTextChunk(texts, V3_CHUNK_KEYWORD);
   const v2Chunk = V2_CHUNK_KEYWORDS.map((keyword) => findTextChunk(texts, keyword)).find(Boolean);
 
-  // SPEC_V3: when both `chara` and `ccv3` are present, `ccv3` MUST win.
+  // SPEC_V3: when both `chara` and `ccv3` are present, `ccv3` MUST win. Most cards
+  // carry both, this editor's own among them, so it is nothing to warn about.
   const chosen = v3Chunk ?? v2Chunk;
   if (!chosen) {
     throw new CardReadError(
@@ -65,9 +66,6 @@ async function readPng(bytes: Uint8Array): Promise<ReadResult> {
   }
 
   const warnings: string[] = [];
-  if (v3Chunk && v2Chunk) {
-    warnings.push('此卡同時含有 V2 與 V3 資料，已依規範採用 V3（ccv3）。');
-  }
 
   let raw: unknown;
   try {

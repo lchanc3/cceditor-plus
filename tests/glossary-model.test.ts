@@ -19,9 +19,9 @@ import {
   GlossaryTerm,
   cardSections,
   duplicateTargets,
-  glossaryReadiness,
   keysWithoutTerms,
   mergeTerms,
+  namesToSettle,
   parseSectionPath,
   scanUsage,
   simplifiedTargets,
@@ -87,7 +87,7 @@ describe('cardSections', () => {
       alternate_greetings: ['a', '', 'c'],
       character_book: lore([{ content: 'one' }, { content: 'two' }]),
     });
-    // `useTranslate` tracks status under exactly these keys.
+    // the translation flow tracks status under exactly these keys.
     expect(paths(fields)).toEqual(['description', 'greeting:0', 'greeting:2', 'lore:0', 'lore:1']);
   });
 
@@ -178,16 +178,21 @@ describe('seedTerms', () => {
     // ordinary word. Skipping on the flag alone lost the lot.
     const fields = card({
       character_book: lore([
-        { keys: ['sacred shield', 'cathedral', 'sisters'], use_regex: true },
+        { keys: ['silver compass', 'observatory', 'keepers'], use_regex: true },
         { keys: ['C.H.I.P.'], use_regex: true },
       ]),
     });
     expect(seedTerms(fields).map((t) => t.source)).toEqual([
-      'sacred shield',
-      'cathedral',
-      'sisters',
+      'silver compass',
+      'observatory',
+      'keepers',
       'C.H.I.P.',
     ]);
+  });
+
+  it('takes a slashed key for a pattern on any entry', () => {
+    const fields = card({ character_book: lore([{ keys: ['/ash.*/i', 'and/or', 'Elder'] }]) });
+    expect(seedTerms(fields).map((t) => t.source)).toEqual(['and/or', 'Elder']);
   });
 
   it('keeps a key with brackets when the entry is not a regex entry', () => {
@@ -243,50 +248,6 @@ describe('sectionGroup', () => {
   });
 });
 
-describe('glossaryReadiness', () => {
-  const fields = card({
-    character_book: lore([
-      { keys: ['Elder'], content: 'a' },
-      { keys: ['Keep'], content: 'b' },
-      { keys: [], content: 'c' },
-    ]),
-  });
-
-  it('counts what would and would not be translated', () => {
-    const ready = glossaryReadiness(fields, [
-      term({ source: 'Elder', target: '長老' }),
-      term({ source: 'Keep' }),
-      term({ source: 'Kaelen', keepOriginal: true }),
-    ]);
-
-    expect(ready).toEqual({
-      terms: 3,
-      decided: 2,
-      undecided: 1,
-      entriesWithKeys: 2,
-      // Only the Elder entry can be given a translated key; Keep is undecided.
-      entriesCovered: 1,
-    });
-  });
-
-  it('reports an empty glossary as covering nothing', () => {
-    expect(glossaryReadiness(fields, [])).toEqual({
-      terms: 0,
-      decided: 0,
-      undecided: 0,
-      entriesWithKeys: 2,
-      entriesCovered: 0,
-    });
-  });
-
-  it('does not count a kept-original term as covering its entry', () => {
-    // Nothing is appended for a term staying in the source language, so the
-    // entry gains no new key.
-    const ready = glossaryReadiness(fields, [term({ source: 'Elder', keepOriginal: true })]);
-    expect(ready.entriesCovered).toBe(0);
-  });
-});
-
 describe('scanUsage', () => {
   const fields = card({
     description: 'The Grand Maiden Elder rules. The Grand Maiden Elder is old.',
@@ -295,7 +256,7 @@ describe('scanUsage', () => {
   });
 
   it('carries the context the naming pass was given', () => {
-    // The same entry title and snippet `describeTerm` puts in the prompt. Read
+    // The same entry title and snippet the model is shown. Read
     // in the glossary UI they are what lets somebody judge a 譯名 without
     // already knowing the card: a word with an ordinary everyday sense is only
     // obviously right or wrong next to the entry it keys.
@@ -331,18 +292,50 @@ describe('scanUsage', () => {
     expect(ember.snippet).toContain('guild of smiths');
     expect(ember.snippet).not.toContain('[ON]');
   });
+
+  it('quotes the word itself before a longer one it is part of', () => {
+    const fields = card({
+      description: 'Kaelen is a baker who hates bread.',
+      scenario: 'Kael is the king.',
+    });
+    const [kael] = scanUsage(fields, [term({ source: 'Kael' })]);
+    expect(kael.snippet).toBe('Kael is the king.');
+  });
+
+  it('quotes a plural, and part of a word when there is nothing better', () => {
+    const fields = card({
+      description: 'Parasitesque things.',
+      personality: 'The parasites ride inside machines.',
+      scenario: 'Kaelen is a baker.',
+    });
+    const [parasite, kael] = scanUsage(fields, [
+      term({ source: 'parasite' }),
+      term({ source: 'Kael' }),
+    ]);
+    expect(parasite.snippet).toBe('The parasites ride inside machines.');
+    expect(kael.snippet).toBe('Kaelen is a baker.');
+  });
+
+  it('quotes an alias when that is all the card uses', () => {
+    const fields = card({ description: 'The old bell ringer sleeps.' });
+    const [tamsin] = scanUsage(fields, [
+      term({ source: 'Tamsin Vale', aliases: ['bell ringer'] }),
+    ]);
+    expect(tamsin.snippet).toBe('The old bell ringer sleeps.');
+  });
+
   it('leaves the context out when the card cannot supply it', () => {
     // A key on two entries names neither, and a term nothing mentions has no
     // first occurrence to quote. Both are absent rather than guessed at.
     const fields = card({
       character_book: lore([
-        { keys: ['cathedral'], comment: 'The Order', content: 'a' },
-        { keys: ['cathedral'], comment: 'The Cathedral', content: 'b' },
+        { keys: ['observatory'], comment: 'The Guild', content: 'a' },
+        { keys: ['observatory'], comment: 'The Observatory', content: 'b' },
       ]),
     });
 
     const [shared, absent] = scanUsage(fields, [
-      term({ source: 'cathedral' }),
+      term({ source: 'observatory' }),
       term({ source: 'Emberwright' }),
     ]);
 
@@ -421,6 +414,26 @@ describe('term matching', () => {
   });
 });
 
+describe('namesToSettle', () => {
+  const [entry] = lore([{ keys: ['church', 'the blade', 'Baal'], content: '' }])!.entries;
+
+  it('wants the open terms a section uses and the keys nobody has listed', () => {
+    const terms = [term({ source: 'grail' }), term({ source: 'keep' }), term({ source: 'blade', aliases: ['the blade'] })];
+    expect(namesToSettle('Her grail.', entry, terms).map((t) => t.source)).toEqual([
+      'grail', 'blade', 'church', 'Baal',
+    ]);
+  });
+
+  it('leaves out whatever is decided, and a blank term that was locked', () => {
+    const terms = [
+      term({ source: 'church', target: '教會' }),
+      term({ source: 'blade', aliases: ['the blade'], locked: true }),
+      term({ source: 'Baal', keepOriginal: true }),
+    ];
+    expect(namesToSettle('The church.', entry, terms)).toEqual([]);
+  });
+});
+
 describe('mergeTerms', () => {
   it('lets AI fill in a blank translation', () => {
     const merged = mergeTerms(
@@ -454,6 +467,24 @@ describe('mergeTerms', () => {
     );
     expect(merged[0].target).toBe('聖女長老');
     expect(merged[0].locked).toBe(true);
+  });
+
+  it('does not undo 保留原文 by seeding the same word again', () => {
+    // Seeding happens at the start of every translation, so a merge that takes a
+    // blank for an improvement would undo the decision every single time.
+    const kept = term({ source: 'Baal', keepOriginal: true, origin: 'manual' });
+    const seeded = mergeTerms([kept], [term({ source: 'Baal', origin: 'lore-key' })]);
+    expect(seeded).toEqual([kept]);
+
+    const named = mergeTerms([kept], [term({ source: 'Baal', target: '巴力', origin: 'ai' })]);
+    expect(named[0]).toMatchObject({ keepOriginal: true, target: '' });
+  });
+
+  it('takes nothing from an incoming term nobody has decided', () => {
+    const blank = term({ source: 'Keep', origin: 'manual' });
+    expect(mergeTerms([blank], [term({ source: 'Keep', origin: 'lore-key' })])[0].origin).toBe(
+      'manual',
+    );
   });
 
   it('unions aliases and keeps the more specific kind', () => {
@@ -529,12 +560,18 @@ describe('simplifiedTargets', () => {
     ]);
   });
 
+  it('points at an old character in a name, which is left for its owner to judge', () => {
+    expect(simplifiedTargets([term({ source: 'qi', target: '真气' })], zhTW)[0].found).toEqual([
+      { had: '气', wanted: '氣' },
+    ]);
+  });
+
   it('leaves clean translations, blanks and kept-original terms alone', () => {
     expect(
       simplifiedTargets(
         [
-          term({ source: 'order', target: '聖團' }),
-          term({ source: 'keziah' }),
+          term({ source: 'guild', target: '行會' }),
+          term({ source: 'kassia' }),
           term({ source: 'Baal', target: '巴力', keepOriginal: true }),
         ],
         zhTW,

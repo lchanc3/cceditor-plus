@@ -7,10 +7,10 @@
  */
 
 import { PARAMETER_REJECTED, joinUrl, requestJson } from './http';
+import { parseModels } from './models';
 import {
   ChatMessage,
   ChatOptions,
-  ModelInfo,
   OpenAISettings,
   Provider,
   ProviderError,
@@ -19,12 +19,6 @@ import {
 
 interface ChatCompletion {
   choices?: { message?: { content?: string | null }; finish_reason?: string }[];
-}
-
-interface ModelListResponse {
-  data?: { id: string; name?: string }[];
-  /** Some local servers return a bare array instead of the OpenAI envelope. */
-  models?: { id?: string; name?: string }[];
 }
 
 /**
@@ -84,9 +78,9 @@ async function sendWithParameterFallback<T>(
     } catch (error) {
       if ((error as Error).name === 'AbortError') throw error;
       if (!(error instanceof ProviderError)) throw error;
-      // A 400 that is really a blocked prompt would fail again without the
+      // A 400 that is really about the text would fail again without the
       // parameter, so it is not worth a second round trip.
-      if (error.filtered) throw error;
+      if (error.filtered || error.tooLong) throw error;
       const { status } = error.options;
       if (status === undefined || !PARAMETER_REJECTED.has(status)) throw error;
       lastError = error;
@@ -98,10 +92,13 @@ async function sendWithParameterFallback<T>(
 export function createOpenAIProvider(
   settings: OpenAISettings,
   reasoning: ReasoningLevel = 'auto',
+  /** What this endpoint calls thinking switched off, where it is known. */
+  off = REASONING_EFFORT.off,
 ): Provider {
   const baseUrl = settings.baseUrl.trim() || 'https://api.openai.com/v1';
   const apiKey = settings.apiKey.trim();
-  const effort = reasoning === 'auto' ? undefined : REASONING_EFFORT[reasoning];
+  const effort =
+    reasoning === 'auto' ? undefined : reasoning === 'off' ? off : REASONING_EFFORT[reasoning];
 
   /**
    * Set once the endpoint has been shown not to accept `reasoning_effort`, so a
@@ -122,21 +119,17 @@ export function createOpenAIProvider(
     id: 'openai',
 
     async listModels(signal) {
-      const data = await requestJson<ModelListResponse>(
-        joinUrl(baseUrl, 'models'),
-        { method: 'GET', headers: headers(), signal },
-        '取得模型清單',
+      const models = parseModels(
+        await requestJson(
+          joinUrl(baseUrl, 'models'),
+          { method: 'GET', headers: headers(), signal },
+          '取得模型清單',
+        ),
       );
-
-      const raw = data.data ?? data.models ?? [];
-      const models: ModelInfo[] = raw
-        .map((model) => ({ id: model.id ?? model.name ?? '', label: model.name }))
-        .filter((model) => model.id !== '');
-
       if (models.length === 0) {
         throw new ProviderError('端點回應成功，但沒有列出任何模型。請手動輸入模型名稱。');
       }
-      return models.sort((a, b) => a.id.localeCompare(b.id));
+      return models;
     },
 
     async chat(messages: ChatMessage[], options: ChatOptions = {}) {
@@ -179,7 +172,7 @@ export function createOpenAIProvider(
         const reason = choice?.finish_reason;
         throw new ProviderError(
           reason === 'content_filter'
-            ? '內容被服務端的過濾器攔截，未回傳翻譯結果。'
+            ? '內容被服務端的過濾器攔截，沒有回傳結果。'
             : `模型沒有回傳內容${reason ? `（finish_reason: ${reason}）` : ''}。`,
           { retryable: reason !== 'content_filter', filtered: reason === 'content_filter' },
         );

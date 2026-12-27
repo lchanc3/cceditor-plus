@@ -1,4 +1,5 @@
 export * from './spec';
+export * from './depthPrompt';
 export * from './model';
 export * from './png';
 export * from './read';

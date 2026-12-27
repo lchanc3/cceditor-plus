@@ -22,14 +22,23 @@ import {
   createTranslationMeta,
   readTranslationMeta,
 } from '../src/glossary';
-import { CardAction, CardState, cardReducer, initialCardState } from '../src/state/cardStore';
+import {
+  CardAction,
+  CardState,
+  cardReducer,
+  createCardStore,
+  lostByLeaving,
+  openCard,
+  renamedFrom,
+  reopenDraft,
+} from '../src/state/cardStore';
 
 function run(state: CardState, ...actions: CardAction[]): CardState {
   return actions.reduce(cardReducer, state);
 }
 
 function loaded(model: CardModel = createEmptyCard()): CardState {
-  return cardReducer(initialCardState, { type: 'load', model, origin: 'json', warnings: [] });
+  return openCard({ model });
 }
 
 /** A card with a lorebook, so seeding has something to find. */
@@ -55,13 +64,13 @@ function worldCard(): CardModel {
 const terms = (state: CardState): GlossaryTerm[] => state.glossary.glossary;
 
 /** The glossary as it would actually be exported, read back off the card. */
-const onCard = (state: CardState) => readTranslationMeta(state.model!.fields);
+const onCard = (state: CardState) => readTranslationMeta(state.model.fields);
 
 describe('glossary lives on the card', () => {
   it('starts empty and writes nothing into extensions', () => {
     const state = loaded();
     expect(state.glossary).toEqual(createTranslationMeta());
-    expect(state.model!.fields.extensions[GLOSSARY_NAMESPACE]).toBeUndefined();
+    expect(state.model.fields.extensions[GLOSSARY_NAMESPACE]).toBeUndefined();
   });
 
   it('mirrors every change onto the card', () => {
@@ -81,7 +90,7 @@ describe('glossary lives on the card', () => {
       term: createTerm({ source: 'Elder', target: '聖女長老', locked: true }),
     });
 
-    const reopened = loaded(saved.model!);
+    const reopened = loaded(saved.model);
     expect(terms(reopened)).toEqual(terms(saved));
     expect(reopened.dirty).toBe(false);
   });
@@ -93,7 +102,7 @@ describe('glossary lives on the card', () => {
       terms: [createTerm({ source: 'Ashfall Keep', target: '燼落堡', origin: 'ai' })],
     });
 
-    const reopened = loaded(normalizeCard(JSON.parse(buildCardJson(saved.model!, 'max'))));
+    const reopened = loaded(normalizeCard(JSON.parse(buildCardJson(saved.model, 'max'))));
     expect(terms(reopened)).toEqual(terms(saved));
   });
 
@@ -103,8 +112,10 @@ describe('glossary lives on the card', () => {
       term: createTerm({ source: 'Elder', target: '聖女長老' }),
     });
     // A draft stores the model, so the glossary rides along with no extra work.
-    const restored = cardReducer(initialCardState, { type: 'restore', model: saved.model! });
+    const restored = reopenDraft({ model: saved.model });
     expect(terms(restored)).toEqual(terms(saved));
+    // Nobody has exported it yet, or there would be no draft.
+    expect(restored.dirty).toBe(true);
   });
 
   it('leaves other extensions alone', () => {
@@ -116,8 +127,8 @@ describe('glossary lives on the card', () => {
       term: createTerm({ source: 'Elder', target: '長老' }),
     });
 
-    expect(state.model!.fields.extensions.talkativeness).toBe('0.5');
-    expect(state.model!.fields.extensions.fav).toBe(false);
+    expect(state.model.fields.extensions.talkativeness).toBe('0.5');
+    expect(state.model.fields.extensions.fav).toBe(false);
   });
 
   it('removes the block from the card when cleared', () => {
@@ -128,15 +139,39 @@ describe('glossary lives on the card', () => {
     );
 
     expect(terms(state)).toEqual([]);
-    expect(state.model!.fields.extensions[GLOSSARY_NAMESPACE]).toBeUndefined();
+    expect(state.model.fields.extensions[GLOSSARY_NAMESPACE]).toBeUndefined();
   });
 
-  it('does nothing at all without a card', () => {
-    const state = cardReducer(initialCardState, {
+  it('follows the card when the extensions are replaced some other way', () => {
+    const start = loaded();
+    const named = run(start, {
       type: 'glossary.addTerm',
-      term: createTerm({ source: 'Elder' }),
+      term: createTerm({ source: 'Elder', target: '長老' }),
     });
-    expect(state).toBe(initialCardState);
+
+    // Listing a term that no export or draft would carry is worse than losing it.
+    const emptied = run(named, {
+      type: 'setField',
+      key: 'extensions',
+      value: start.model.fields.extensions,
+    });
+    expect(terms(emptied)).toEqual([]);
+
+    const back = run(emptied, {
+      type: 'setField',
+      key: 'extensions',
+      value: named.model.fields.extensions,
+    });
+    expect(terms(back)).toEqual(terms(named));
+  });
+
+  it('keeps what is being typed as it is typed, though the card holds it trimmed', () => {
+    const state = run(
+      loaded(),
+      { type: 'glossary.setStyleNotes', notes: '用書面語 ' },
+      { type: 'setField', key: 'description', value: 'A mage.' },
+    );
+    expect(state.glossary.styleNotes).toBe('用書面語 ');
   });
 });
 
@@ -232,57 +267,18 @@ describe('editing terms', () => {
   });
 });
 
-describe('section.set', () => {
-  const withCard = () =>
-    loaded({
-      ...worldCard(),
-      fields: { ...worldCard().fields, alternate_greetings: ['first', 'second'] },
-    });
-
-  it('writes back to a plain field', () => {
-    const state = run(withCard(), { type: 'section.set', path: 'description', value: '譯文' });
-    expect(state.model!.fields.description).toBe('譯文');
-    expect(state.dirty).toBe(true);
-  });
-
-  it('writes back to a greeting', () => {
-    const state = run(withCard(), { type: 'section.set', path: 'greeting:1', value: '第二句' });
-    expect(state.model!.fields.alternate_greetings).toEqual(['first', '第二句']);
-  });
-
-  it('writes back to a lorebook entry, leaving its keys alone', () => {
-    const state = run(withCard(), { type: 'section.set', path: 'lore:0', value: '她統治了八十年。' });
-    const entry = state.model!.fields.character_book!.entries[0];
-    expect(entry.content).toBe('她統治了八十年。');
-    expect(entry.keys).toEqual(['Grand Maiden Elder']);
-  });
-
-  it('ignores a path it does not recognise', () => {
-    const before = withCard();
-    expect(run(before, { type: 'section.set', path: 'tags', value: 'x' })).toBe(before);
-  });
-
-  it('ignores an index that no longer exists', () => {
-    // Paths are captured before a translation run and can outlive the entry
-    // they named; growing a sparse array instead would corrupt the card.
-    const before = withCard();
-    expect(run(before, { type: 'section.set', path: 'greeting:9', value: 'x' })).toBe(before);
-    expect(run(before, { type: 'section.set', path: 'lore:9', value: 'x' })).toBe(before);
-  });
-});
-
 describe('lore.addKeyList', () => {
   const withEntry = () => loaded(worldCard());
 
   it('appends translated keys without replacing the originals', () => {
     const state = run(withEntry(), {
       type: 'lore.addKeyList',
-      index: 0,
+      id: 'lore#0',
       field: 'keys',
       keys: ['聖女長老'],
     });
 
-    expect(state.model!.fields.character_book!.entries[0].keys).toEqual([
+    expect(state.model.fields.character_book!.entries[0].keys).toEqual([
       'Grand Maiden Elder',
       '聖女長老',
     ]);
@@ -291,21 +287,21 @@ describe('lore.addKeyList', () => {
   it('does not split on commas, which a translated term may contain', () => {
     const state = run(withEntry(), {
       type: 'lore.addKeyList',
-      index: 0,
+      id: 'lore#0',
       field: 'keys',
       keys: ['長老, 大人'],
     });
-    expect(state.model!.fields.character_book!.entries[0].keys).toContain('長老, 大人');
+    expect(state.model.fields.character_book!.entries[0].keys).toContain('長老, 大人');
   });
 
   it('skips keys the entry already has, and blank ones', () => {
     const state = run(withEntry(), {
       type: 'lore.addKeyList',
-      index: 0,
+      id: 'lore#0',
       field: 'keys',
       keys: ['Grand Maiden Elder', '  ', '聖女長老'],
     });
-    expect(state.model!.fields.character_book!.entries[0].keys).toEqual([
+    expect(state.model.fields.character_book!.entries[0].keys).toEqual([
       'Grand Maiden Elder',
       '聖女長老',
     ]);
@@ -317,12 +313,12 @@ describe('lore.addKeyList', () => {
     // because "not already present" was measured against the original keys only.
     const state = run(withEntry(), {
       type: 'lore.addKeyList',
-      index: 0,
+      id: 'lore#0',
       field: 'keys',
       keys: ['七歲', '七歲', ' 七歲 ', '八歲'],
     });
 
-    expect(state.model!.fields.character_book!.entries[0].keys).toEqual([
+    expect(state.model.fields.character_book!.entries[0].keys).toEqual([
       'Grand Maiden Elder',
       '七歲',
       '八歲',
@@ -332,12 +328,12 @@ describe('lore.addKeyList', () => {
   it('treats a key that differs only in case as one it already has', () => {
     const state = run(withEntry(), {
       type: 'lore.addKeyList',
-      index: 0,
+      id: 'lore#0',
       field: 'keys',
       keys: ['grand maiden elder', 'Elder', 'elder'],
     });
 
-    expect(state.model!.fields.character_book!.entries[0].keys).toEqual([
+    expect(state.model.fields.character_book!.entries[0].keys).toEqual([
       'Grand Maiden Elder',
       'Elder',
     ]);
@@ -350,115 +346,248 @@ describe('lore.addKeyList', () => {
       field: 'secondary_keys',
       raw: '燼落堡, 灰堡',
     });
-    expect(state.model!.fields.character_book!.entries[1].secondary_keys).toEqual([
+    expect(state.model.fields.character_book!.entries[1].secondary_keys).toEqual([
       '燼落堡',
       '灰堡',
     ]);
   });
 });
 
-describe('reverting one section', () => {
-  const ORIGINAL = 'The Grand Maiden Elder rules Ashfall Keep.';
-
-  /** What a translation does: writes the result and hands over what it replaced. */
-  const translated = (value: string): CardAction => ({
-    type: 'section.set',
-    path: 'description',
-    value,
-    previous: ORIGINAL,
+/** The raw box under 進階. It holds on to old text for as long as somebody is typing in it. */
+describe('editing the extensions by hand', () => {
+  const start = () => {
+    const model = createEmptyCard();
+    model.fields.extensions = { talkativeness: '0.5', fav: true };
+    return loaded(model);
+  };
+  const edit = (from: CardState, to: Record<string, unknown>): CardAction => ({
+    type: 'extensions.edit',
+    from: from.model.fields.extensions,
+    to,
   });
 
-  it('puts back what a translation wrote over', () => {
-    const state = run(loaded(worldCard()), translated('很抱歉，我無法翻譯此內容。'));
-    expect(state.model?.fields.description).toBe('很抱歉，我無法翻譯此內容。');
-
-    const back = cardReducer(state, { type: 'revert', path: 'description' });
-    expect(back.model?.fields.description).toBe(ORIGINAL);
-    expect(back.reverts.description.reverted).toBe(true);
+  it('changes, adds and removes', () => {
+    const before = start();
+    const state = run(before, edit(before, { talkativeness: '0.9', world: 'Elsewhere' }));
+    expect(state.model.fields.extensions).toEqual({ talkativeness: '0.9', world: 'Elsewhere' });
   });
 
-  it('swaps, so pressing it again brings the translation back', () => {
-    // The point of a swap over a restore: a mis-click costs nothing.
+  it('leaves alone whatever else changed in the meantime', () => {
+    const before = start();
     const state = run(
-      loaded(worldCard()),
-      translated('燼落堡由聖女長老統治。'),
-      { type: 'revert', path: 'description' },
-      { type: 'revert', path: 'description' },
+      before,
+      { type: 'glossary.addTerm', term: createTerm({ source: 'Elder', target: '長老' }) },
+      edit(before, { talkativeness: '0.9', fav: true }),
     );
-
-    expect(state.model?.fields.description).toBe('燼落堡由聖女長老統治。');
-    expect(state.reverts.description.reverted).toBe(false);
+    expect(state.model.fields.extensions.talkativeness).toBe('0.9');
+    expect(terms(state).map((term) => term.target)).toEqual(['長老']);
+    expect(onCard(state)?.glossary).toEqual(terms(state));
   });
 
-  it('keeps an edit made after the translation as the way forward', () => {
-    // Reverting must not be a way to lose work either. Whatever is on the card
-    // when revert is pressed becomes what pressing it again returns to.
-    const state = run(
-      loaded(worldCard()),
-      translated('燼落堡由聖女長老統治。'),
-      { type: 'section.set', path: 'description', value: '燼落堡由聖女長老掌管。' },
-      { type: 'revert', path: 'description' },
-    );
-
-    expect(state.model?.fields.description).toBe(ORIGINAL);
-    expect(cardReducer(state, { type: 'revert', path: 'description' }).model?.fields.description).toBe(
-      '燼落堡由聖女長老掌管。',
-    );
+  it('is no edit when nothing in it was changed', () => {
+    const before = start();
+    expect(run(before, edit(before, { talkativeness: '0.5', fav: true }))).toBe(before);
   });
 
-  it('is recorded only by a translation, not by typing', () => {
-    const typed = run(loaded(worldCard()), {
-      type: 'section.set',
-      path: 'description',
-      value: 'typed by hand',
+  it('can change the glossary too', () => {
+    const before = run(start(), {
+      type: 'glossary.addTerm',
+      term: createTerm({ source: 'Elder', target: '長老' }),
+    });
+    const state = run(before, edit(before, { talkativeness: '0.5', fav: true }));
+    expect(terms(state)).toEqual([]);
+  });
+});
+
+describe('what leaving the card would lose', () => {
+  const typed: CardAction = { type: 'setField', key: 'description', value: 'A mage.' };
+  const landed: CardAction = {
+    type: 'section.landed',
+    id: 'description',
+    over: 'A mage.',
+    source: 'A mage.',
+    text: '一名法師。',
+  };
+
+  it('is nothing on a card that was only looked at', () => {
+    expect(lostByLeaving(loaded())).toBeNull();
+  });
+
+  it('is the work, until it has been exported, and again once it is changed after that', () => {
+    const state = run(loaded(), typed);
+    expect(lostByLeaving(state)).toBe('work');
+
+    const exported = run(state, { type: 'exported' });
+    expect(lostByLeaving(exported)).toBeNull();
+    expect(lostByLeaving(run(exported, { ...typed, value: 'A witch.' }))).toBe('work');
+    expect(lostByLeaving(run(exported, { type: 'replaceImage', bytes: new Uint8Array() }))).toBe('work');
+  });
+
+  it('is the originals on a translated card, which no export carries', () => {
+    const exported = run(loaded(), typed, landed, { type: 'exported' });
+    expect(lostByLeaving(exported)).toBe('originals');
+  });
+
+  it('is still known when the draft is picked up again', () => {
+    const { model, ids, texts, exported } = run(loaded(), typed, landed, { type: 'exported' });
+    const sections = { ids, texts };
+    expect(lostByLeaving(reopenDraft({ model, sections, exported }))).toBe('originals');
+    expect(lostByLeaving(reopenDraft({ model, sections }))).toBe('work');
+  });
+});
+
+describe('the store', () => {
+  it('can be read the moment it changes, and stays quiet when nothing did', () => {
+    const store = createCardStore(loaded());
+    const seen: string[] = [];
+    const off = store.subscribe(() => void seen.push(store.getState().model.fields.name));
+
+    store.dispatch({ type: 'greeting.move', index: 0, direction: 1 });
+    expect(seen).toEqual([]);
+
+    store.dispatch({ type: 'setField', key: 'name', value: 'Iris' });
+    expect(seen).toEqual(['Iris']);
+
+    off();
+    store.dispatch({ type: 'setField', key: 'name', value: 'Kael' });
+    expect(seen).toHaveLength(1);
+  });
+
+  it('holds one card, so what comes late for the last never reaches the next', () => {
+    const model = createEmptyCard();
+    const [last, next] = [createCardStore(openCard({ model })), createCardStore(openCard({ model }))];
+    expect(last.id).not.toBe(next.id);
+
+    last.dispatch({ type: 'replaceImage', bytes: new Uint8Array([1]) });
+    last.dispatch({ type: 'glossary.addTerm', term: createTerm({ source: 'Elder' }) });
+    expect(next.getState()).toEqual(openCard({ model }));
+  });
+});
+
+/**
+ * Typing a new name into the card is how a character gets renamed. The prose
+ * spells the old one out, so the new one is put in the glossary, where every
+ * pass already looks.
+ */
+describe('renaming the character', () => {
+  const named = (name: string): CardModel => {
+    const model = createEmptyCard();
+    model.fields.name = name;
+    return model;
+  };
+  const type = (state: CardState, ...values: string[]) =>
+    run(state, ...values.map((value): CardAction => ({ type: 'setField', key: 'name', value })));
+  const names = (state: CardState) =>
+    terms(state).map(({ source, target, keepOriginal }) => [source, keepOriginal ? '=' : target]);
+
+  it('settles what the old name becomes, on the card as well', () => {
+    const state = type(loaded(named('Kassia')), '凱茜');
+    expect(terms(state)).toMatchObject([
+      { source: 'Kassia', target: '凱茜', kind: 'person', origin: 'manual' },
+    ]);
+    expect(onCard(state)!.glossary).toEqual(terms(state));
+    expect(renamedFrom(state)).toBe('Kassia');
+  });
+
+  it('goes by the name the card came with, however it is typed', () => {
+    expect(names(type(loaded(named('Kassia')), 'Kass', '', '凱', '凱茜'))).toEqual([['Kassia', '凱茜']]);
+  });
+
+  it('keeps the aliases while the box is empty', () => {
+    const start = run(loaded(named('Kassia')), {
+      type: 'glossary.addTerm',
+      term: createTerm({ source: 'Kassia', target: '克茲雅', aliases: ['Kass'], origin: 'ai' }),
+    });
+    const [term] = terms(type(start, '凱茜', '', '凱西'));
+    expect(term).toMatchObject({ target: '凱西', aliases: ['Kass'], origin: 'manual' });
+  });
+
+  it('takes it back when the old name is put back', () => {
+    for (const steps of [['凱茜', 'Kassia'], ['凱茜', '', 'Kassia']]) {
+      const state = type(loaded(named('Kassia')), ...steps);
+      expect(terms(state).filter((term) => term.target !== '')).toEqual([]);
+      expect(renamedFrom(state)).toBeNull();
+    }
+  });
+
+  it('is not what adding to the name means', () => {
+    expect(terms(type(loaded(named('Kassia')), 'Kassia v2'))).toEqual([]);
+  });
+
+  it('leaves a decision that has nothing to do with it alone', () => {
+    const start = run(loaded(named('Kassia')), {
+      type: 'glossary.addTerm',
+      term: createTerm({ source: 'Kassia', target: '克茲雅' }),
+    });
+    expect(names(type(start, 'Kassia v2', 'Kassia'))).toEqual([['Kassia', '克茲雅']]);
+  });
+
+  it('does not touch a locked term', () => {
+    const start = run(loaded(named('Kassia')), {
+      type: 'glossary.addTerm',
+      term: createTerm({ source: 'Kassia', target: '克茲雅', locked: true }),
+    });
+    expect(names(type(start, '凱茜'))).toEqual([['Kassia', '克茲雅']]);
+  });
+
+  it('knows the old name again when the card or its draft is reopened', () => {
+    const { model } = type(loaded(named('Kassia')), '凱茜');
+    const restored = reopenDraft({ model });
+    for (const state of [loaded(model!), restored]) {
+      expect(renamedFrom(state)).toBe('Kassia');
+      expect(names(type(state, '凱西'))).toEqual([['Kassia', '凱西']]);
+    }
+  });
+
+  it('can be reverted, and put back, taking the glossary with it', () => {
+    const renamed = type(loaded(named('Kassia')), '凱茜');
+    const back = run(renamed, { type: 'section.revert', id: 'name' });
+    expect(back.model.fields.name).toBe('Kassia');
+    expect(terms(back)).toEqual([]);
+
+    const again = run(back, { type: 'section.revert', id: 'name' });
+    expect(again.model.fields.name).toBe('凱茜');
+    expect(names(again)).toEqual([['Kassia', '凱茜']]);
+  });
+
+  it('offers no way back once the old name has been typed in again', () => {
+    expect(type(loaded(named('Kassia')), '凱茜', 'Kassia').texts).toEqual({});
+  });
+
+  it('offers the way back on a card that was renamed before it was opened', () => {
+    const { model } = type(loaded(named('Kassia')), '凱茜');
+    const back = run(loaded(model!), { type: 'section.revert', id: 'name' });
+    expect(back.model.fields.name).toBe('Kassia');
+  });
+
+  describe('by translating it', () => {
+    const landing = (over: string, text: string): CardAction => ({
+      type: 'section.landed', id: 'name', over, source: 'Kassia', text,
     });
 
-    expect(typed.reverts).toEqual({});
-    expect(cardReducer(typed, { type: 'revert', path: 'description' })).toBe(typed);
-  });
+    it('settles the old name just the same, as the choice of a model', () => {
+      const state = run(loaded(named('Kassia')), landing('Kassia', '克茲雅'));
+      expect(terms(state)).toMatchObject([{ source: 'Kassia', target: '克茲雅', origin: 'ai' }]);
 
-  it('holds one section without touching the others', () => {
-    // The reason this is per section: a run of many sections comes back with
-    // one bad one, and that one is what needs undoing.
-    const state = run(
-      loaded(worldCard()),
-      translated('譯文一'),
-      { type: 'section.set', path: 'lore:0', value: '譯文二', previous: '長老設定原文' },
-      { type: 'revert', path: 'lore:0' },
-    );
-
-    expect(state.model?.fields.description).toBe('譯文一');
-    expect(state.model?.fields.character_book?.entries[0].content).toBe('長老設定原文');
-  });
-
-  it('drops the records when another card is opened', () => {
-    // Paths into the previous card would put its text into this one.
-    const state = run(
-      loaded(worldCard()),
-      translated('x'),
-      { type: 'load', model: createEmptyCard(), origin: 'json', warnings: [] },
-    );
-    expect(state.reverts).toEqual({});
-  });
-
-  it('comes back with a restored draft', () => {
-    // The case it exists for: the run went wrong, the tab was closed, and the
-    // card is reopened from the draft.
-    const damaged = run(loaded(worldCard()), translated('很抱歉。')).model!;
-
-    const state = cardReducer(initialCardState, {
-      type: 'restore',
-      model: damaged,
-      reverts: { description: { other: ORIGINAL, reverted: false } },
+      const redone = run(state, landing('克茲雅', '凱西亞'));
+      expect(names(redone)).toEqual([['Kassia', '凱西亞']]);
     });
 
-    expect(cardReducer(state, { type: 'revert', path: 'description' }).model?.fields.description).toBe(
-      ORIGINAL,
-    );
+    it('does not overrule what somebody put in the glossary', () => {
+      const start = run(loaded(named('Kassia')), {
+        type: 'glossary.addTerm',
+        term: createTerm({ source: 'Kassia', target: '凱茜' }),
+      });
+      expect(names(run(start, landing('Kassia', '克茲雅')))).toEqual([['Kassia', '凱茜']]);
+    });
   });
 
-  it('ignores a path that names nothing on this card', () => {
-    const state = run(loaded(worldCard()), translated('x'));
-    expect(cardReducer(state, { type: 'revert', path: 'lore:99' })).toBe(state);
+  it('seeds the old name, not the new one', () => {
+    const state = run(type(loaded(named('Kassia')), '凱茜'), { type: 'glossary.seed' });
+    expect(names(state)).toEqual([['Kassia', '凱茜']]);
+  });
+
+  it('says nothing about a card that is being written from scratch', () => {
+    expect(terms(type(loaded(), 'K', 'Ke', '凱茜'))).toEqual([]);
   });
 });

@@ -1,160 +1,184 @@
-import { CheckCircle2, RotateCcw, X } from 'lucide-react';
+import { X } from 'lucide-react';
+import { Fragment, ReactNode } from 'react';
 
-import type { SectionResult } from '../ai';
-import type { TranslationIssue } from '../glossary';
+import type { FailureReason, Outcome } from '../ai';
 import { cn } from '../lib/utils';
+import type { ReportedSection } from '../state/report';
+import type { SectionId } from '../state/sections';
 
-export interface RunReport {
-  results: SectionResult[];
-  issues: Record<string, TranslationIssue[]>;
-  /** The lorebook keys could not be translated, so those entries keep only their originals. */
-  keysFailed?: boolean;
-}
-
-const ISSUE_LABELS: Record<TranslationIssue['kind'], string> = {
-  untranslated: '未翻譯',
-  macro: '巨集',
-  structure: '結構',
-  script: '字體',
-  encoding: '編碼',
-  note: '夾註',
+const FAILURE_LABELS: Record<FailureReason, string> = {
+  filtered: '（內容過濾）',
+  tooLong: '（超出長度）',
+  throttled: '（限流）',
+  error: '',
 };
+
+/** The five kinds, in the words CONTEXT.md gives them and the order they are read in. */
+const KIND_LABELS: [Outcome['kind'], string][] = [
+  ['done', '翻好了'],
+  ['doubtful', '有疑慮'],
+  ['echoed', '沒翻到'],
+  ['failed', '失敗'],
+  ['unreached', '沒輪到'],
+];
+
+/** The results of one kind, narrowed so that kind's own fields can be read. */
+function ofKind<K extends Outcome['kind']>(results: ReportedSection[], kind: K) {
+  return results.filter(
+    (result): result is ReportedSection & { outcome: Extract<Outcome, { kind: K }> } =>
+      result.outcome.kind === kind,
+  );
+}
 
 /**
  * What the last translation run did.
  *
- * Failures are listed rather than thrown away, because partial success is the
+ * Everything is listed rather than thrown away, because partial success is the
  * normal outcome: character cards trip content filters routinely, and nineteen
  * good translations should not be lost to the twentieth. The retry button is
- * limited to what failed — re-running everything would translate the finished
- * sections a second time, which costs tokens and degrades them.
+ * limited to the sections that have no translation to show for it — re-running
+ * everything would spend tokens on the ones already finished.
  */
 export function TranslateReport({
-  report,
+  sections: results,
+  retryable,
+  namingFailed,
   onRetry,
   onDismiss,
   onJump,
 }: {
-  report: RunReport;
-  onRetry: (paths: string[]) => void;
+  sections: ReportedSection[];
+  /** Those a bulk retry may touch, which is not quite all that have nothing to show. */
+  retryable: SectionId[];
+  /** Why some names were not settled before the text was translated. */
+  namingFailed: string | undefined;
+  onRetry: (ids: SectionId[]) => void;
   onDismiss: () => void;
-  onJump: (path: string) => void;
+  onJump: (id: SectionId) => void;
 }) {
-  const { results, issues, keysFailed } = report;
-  const done = results.filter((r) => r.text !== undefined);
-  const failed = results.filter((r) => r.error !== undefined && !r.skipped);
-  const skipped = results.filter((r) => r.skipped);
-  const flagged = results.filter((r) => (issues[r.path]?.length ?? 0) > 0);
-  const throttled = failed.some((r) => r.transient);
+  const doubtful = ofKind(results, 'doubtful');
+  const echoed = ofKind(results, 'echoed');
+  const failed = ofKind(results, 'failed');
+  const unreached = ofKind(results, 'unreached');
 
-  const tone = failed.length > 0 ? 'error' : flagged.length > 0 ? 'warn' : 'ok';
+  const edited = unreached.filter((r) => r.outcome.reason === 'edited');
+  const cancelled = unreached.some((r) => r.outcome.reason === 'cancelled');
+  const stopped = unreached.some((r) => r.outcome.reason === 'stopped');
+
+  const converted = results.reduce(
+    (sum, { outcome }) => sum + ('converted' in outcome ? outcome.converted : 0),
+    0,
+  );
+
+  const tone = failed.length > 0 ? 'error' : results.every((r) => r.outcome.kind === 'done') ? 'ok' : 'warn';
   const tones = {
-    error: 'border-red-500/40 bg-red-500/10',
-    warn: 'border-amber-500/40 bg-amber-500/10',
-    ok: 'border-gold/30 bg-gold/5',
+    error: 'bg-danger-soft text-on-danger-soft',
+    warn: 'bg-warn-soft text-on-warn-soft',
+    ok: 'bg-accent-soft text-on-accent-soft',
   } as const;
 
-  const retryable = [...failed, ...skipped].map((r) => r.path);
+  const counts = KIND_LABELS.map(([kind, label]) => [ofKind(results, kind).length, label] as const)
+    .filter(([count]) => count > 0)
+    .map(([count, label]) => `${count} 段${label}`);
+
+  const link = ({ id, label }: ReportedSection) => (
+    <button
+      onClick={() => onJump(id)}
+      className="cursor-pointer font-medium underline underline-offset-3"
+    >
+      {label}
+    </button>
+  );
+  const section = (result: ReportedSection, children: ReactNode) => (
+    <li key={result.id}>
+      {link(result)}
+      {children}
+    </li>
+  );
 
   return (
-    <div className={cn('rounded border px-4 py-3 text-sm', tones[tone])}>
+    <div className={cn('rounded-lg px-4 py-3 text-sm', tones[tone])}>
       <div className="flex items-start gap-3">
-        {tone === 'ok' && <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-gold" />}
-
-        <div className="min-w-0 flex-1 space-y-3">
+        <div className="min-w-0 flex-1 space-y-2">
           <p className="font-bold">
-            翻譯完成：{done.length} 段成功
-            {failed.length > 0 && `，${failed.length} 段失敗`}
-            {skipped.length > 0 && `，${skipped.length} 段未嘗試`}
-            {flagged.length > 0 && `，${flagged.length} 段有疑慮`}
+            {cancelled ? '翻譯已取消' : stopped ? '翻譯提前停止' : '翻譯完成'}：{counts.join('，')}
           </p>
 
-          {skipped.length > 0 && (
-            <p className="text-xs text-dim">
+          {converted > 0 && (
+            <p>譯文裡混進的 {converted} 個簡體字已轉成繁體。</p>
+          )}
+
+          {cancelled && (
+            <p>取消前翻完的段落已經寫入，其餘維持原樣。</p>
+          )}
+
+          {stopped && (
+            <p>
               連續的錯誤看起來會影響每一段（金鑰、模型名稱或連線問題），因此提前停止，沒有把剩下的請求送出去。
             </p>
           )}
 
-          {keysFailed && (
-            <p className="text-xs text-dim">
-              翻譯開始前為世界書關鍵字議定譯名的那一步失敗了，所以這趟譯文裡沒有釘住它們，條目也只剩原文關鍵字——
-              譯後的卡片上，讀者打譯文裡的詞不會觸發它們。到「詞彙」分頁決定譯名後按「套用譯詞到世界書關鍵字」可以補上關鍵字；
-              要讓譯文本身也一致，得重翻一次。
+          {namingFailed && (
+            <p>
+              翻譯前的定名沒有全部完成：{namingFailed}
+              少了譯名的詞由模型在各段自己翻，可能前後不一致，相關的世界書條目也只有原文關鍵字，
+              讀者打譯文裡的詞不會觸發它們。到「詞彙」按「AI 決定譯名」，再按「套用譯詞到世界書關鍵字」，
+              可以補上關鍵字；要讓譯文也一致，得重翻用到那些詞的段落。
             </p>
           )}
 
-          {throttled && (
-            <p className="text-xs text-dim">
+          {failed.some((r) => r.outcome.reason === 'throttled') && (
+            <p>
               端點回報了速率限制。已自動放慢並重試，但配額是按時間窗計算的——過一分鐘再重試失敗的段落通常就會過。
               免費方案的每分鐘請求數很容易在長卡片上用完。
             </p>
           )}
 
-          {failed.length > 0 && (
+          {failed.length + echoed.length + edited.length > 0 && (
             <ul className="space-y-1.5">
-              {failed.map((result) => (
-                <li key={result.path} className="text-xs">
-                  <button
-                    onClick={() => onJump(result.path)}
-                    className="text-gold underline underline-offset-2"
-                  >
-                    {result.label}
-                  </button>
-                  <span className="text-dim">
-                    {result.filtered
-                      ? '（內容過濾）'
-                      : result.tooLong
-                        ? '（超出長度）'
-                        : result.transient
-                          ? '（限流）'
-                          : ''}{' '}
-                    —{' '}
-                    {result.error}
-                  </span>
-                </li>
-              ))}
+              {failed.map((result) =>
+                section(
+                  result,
+                  <span>
+                    {FAILURE_LABELS[result.outcome.reason]} — {result.outcome.message}
+                  </span>,
+                ),
+              )}
+              {echoed.map((result) =>
+                section(
+                  result,
+                  <span> — 模型把原文原封退了回來，卡片維持原樣。</span>,
+                ),
+              )}
+              {edited.map((result) =>
+                section(
+                  result,
+                  <span> — 翻譯途中你改了這一段，所以保留你的內容。</span>,
+                ),
+              )}
             </ul>
           )}
 
-          {flagged.length > 0 && (
-            <div className="space-y-1.5">
-              {flagged.map((result) => (
-                <div key={result.path} className="text-xs">
-                  <button
-                    onClick={() => onJump(result.path)}
-                    className="text-gold underline underline-offset-2"
-                  >
-                    {result.label}
-                  </button>
-                  <ul className="mt-1 ml-3 space-y-1 text-dim">
-                    {issues[result.path].map((issue, i) => (
-                      <li key={i}>
-                        <span className="text-amber-300">[{ISSUE_LABELS[issue.kind]}]</span>{' '}
-                        {issue.message}
-                        {issue.excerpt && (
-                          <span className="mt-0.5 block text-dim/70">{issue.excerpt}</span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+          {doubtful.length > 0 && (
+            <p>
+              已經寫進卡片，但要你看一下：
+              {doubtful.map((result, index) => (
+                <Fragment key={result.id}>
+                  {index > 0 && '、'}
+                  {link(result)}
+                </Fragment>
               ))}
-              <p className="text-xs text-dim/70">
-                這些是自動檢查的結果，譯文沒有被自動改動——請自行判斷是否要修。
-              </p>
-            </div>
+            </p>
           )}
 
           {retryable.length > 0 && (
-            <button onClick={() => onRetry(retryable)} className="btn-quiet">
-              <RotateCcw className="size-3.5" />
+            <button onClick={() => onRetry(retryable)} className="btn-base border border-current">
               只重試這 {retryable.length} 段
             </button>
           )}
-
         </div>
 
-        <button onClick={onDismiss} className="tap -m-2 shrink-0 p-2 opacity-70 hover:opacity-100">
+        <button onClick={onDismiss} className="tap state -m-2.5 flex shrink-0 items-center justify-center rounded-lg">
           <X className="size-4" />
           <span className="sr-only">關閉</span>
         </button>

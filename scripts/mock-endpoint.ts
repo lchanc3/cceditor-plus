@@ -154,32 +154,6 @@ const server = createServer(async (req, res) => {
     await wait(20_000);
   }
 
-  // Lorebook keys are asked about by number and answered by number. The generic
-  // reply — the prompt, echoed back — is exactly the malformed answer the real
-  // parser is built to reject, so this path could not be walked at all without
-  // answering it in its own shape.
-  if (content.includes('【待翻譯關鍵字】')) {
-    // Only the listing, never the system prompt: its rules are a numbered list
-    // too, and a mock that answers those is answering its own instructions.
-    const listing = parsed.messages?.filter((m) => m.role === 'user').at(-1)?.content ?? '';
-    const numbered = [...listing.matchAll(/^(\d+)\. (.+)$/gm)];
-
-    console.log(`keys  ${numbered.length}: ${numbered.map((m) => m[2]).join(' ')}`);
-    send(res, 200, {
-      choices: [
-        {
-          message: {
-            content: JSON.stringify({
-              keys: numbered.map((match) => ({ i: Number(match[1]), t: `譯${match[2]}` })),
-            }),
-          },
-          finish_reason: 'stop',
-        },
-      ],
-    });
-    return;
-  }
-
   // The listing-based glossary passes want JSON, and a fake translation of the
   // prompt is not JSON — so without this the mock can exercise everything
   // except the flow that most needs walking end to end.

@@ -1,4 +1,6 @@
-export type ProviderId = 'gemini' | 'openai';
+import type { ModelInfo } from './models';
+
+export type ProviderId = 'gemini' | 'nanogpt' | 'openai';
 
 /**
  * How hard the model should think before it answers.
@@ -37,11 +39,6 @@ export interface ChatOptions {
   signal?: AbortSignal;
 }
 
-export interface ModelInfo {
-  id: string;
-  label?: string;
-}
-
 export interface Provider {
   readonly id: ProviderId;
   chat(messages: ChatMessage[], options?: ChatOptions): Promise<string>;
@@ -50,6 +47,12 @@ export interface Provider {
 }
 
 export interface GeminiSettings {
+  apiKey: string;
+  model: string;
+}
+
+/** The address is not a setting: there is one, and it is in `nanogpt.ts`. */
+export interface NanoGptSettings {
   apiKey: string;
   model: string;
 }
@@ -63,6 +66,7 @@ export interface OpenAISettings {
 export interface AISettings {
   provider: ProviderId;
   gemini: GeminiSettings;
+  nanogpt: NanoGptSettings;
   openai: OpenAISettings;
   targetLang: string;
   temperature: number;
@@ -102,6 +106,8 @@ export interface AISettings {
 export const DEFAULT_SETTINGS: AISettings = {
   provider: 'gemini',
   gemini: { apiKey: '', model: 'gemini-3.5-flash-lite' },
+  // No default model: which ones there are changes from week to week.
+  nanogpt: { apiKey: '', model: '' },
   openai: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' },
   targetLang: '繁體中文',
   temperature: 0.3,
@@ -114,7 +120,6 @@ export const DEFAULT_SETTINGS: AISettings = {
 export const OPENAI_PRESETS: { label: string; baseUrl: string }[] = [
   { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
   { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
-  { label: 'NanoGPT', baseUrl: 'https://nano-gpt.com/api/v1' },
   { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' },
   { label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' },
   { label: 'LM Studio（本機）', baseUrl: 'http://localhost:1234/v1' },

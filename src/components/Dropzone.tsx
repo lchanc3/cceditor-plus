@@ -1,4 +1,4 @@
-import { FilePlus2, Upload } from 'lucide-react';
+import { Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 
 import { cn } from '../lib/utils';
@@ -35,24 +35,23 @@ export function Dropzone({
           handleFiles(event.dataTransfer.files);
         }}
         className={cn(
-          'rounded-lg border border-dashed bg-surface transition-colors',
-          dragging ? 'border-gold bg-gold/5' : 'border-line-bright',
+          'rounded-xl border-2 border-dashed bg-surface',
+          dragging ? 'border-accent bg-accent-soft' : 'border-line-bright',
           busy && 'pointer-events-none opacity-60',
         )}
       >
         <button
           onClick={() => inputRef.current?.click()}
           disabled={busy}
-          className="flex w-full flex-col items-center gap-4 px-6 py-12 text-center sm:py-16"
+          className="state flex w-full flex-col items-center gap-3 rounded-xl px-6 py-12 text-center sm:py-16"
         >
-          <span className="flex size-16 items-center justify-center rounded-full border border-line bg-field">
-            {busy ? <Spinner className="size-7 text-gold" /> : <Upload className="size-7 text-gold" />}
-          </span>
-          <span className="space-y-1">
-            <span className="block font-serif text-xl text-gold">上傳角色卡</span>
-            <span className="block text-sm text-dim">點擊選擇，或把檔案拖進來</span>
-            <span className="block text-xs text-dim/70">支援 PNG（v1 / v2 / v3）與 JSON</span>
-          </span>
+          {busy ? (
+            <Spinner className="size-8 text-accent" />
+          ) : (
+            <Upload className="size-8 text-accent" />
+          )}
+          <span className="text-2xl">開啟角色卡</span>
+          <span className="text-sm text-dim">點一下選檔案，或把檔案拖進來。PNG 和 JSON 都可以。</span>
         </button>
 
         <input
@@ -70,15 +69,12 @@ export function Dropzone({
 
       <div className="flex justify-center">
         <button onClick={onBlank} className="btn-ghost">
-          <FilePlus2 className="size-4" />
           從空白卡片開始
         </button>
       </div>
 
-      <p className="text-center text-xs leading-relaxed text-dim/80">
-        所有處理都在你的瀏覽器內完成。卡片不會上傳到任何伺服器；
-        <br className="hidden sm:block" />
-        只有在你按下翻譯時，該欄位的文字才會送往你自己設定的 AI 服務。
+      <p className="text-center text-sm text-dim">
+        只有按下翻譯時，那一段文字才會送到你自己設定的 AI 服務。
       </p>
     </div>
   );

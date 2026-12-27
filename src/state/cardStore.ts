@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useReducer } from 'react';
+import { useSyncExternalStore } from 'react';
 
 import {
   CardFields,
@@ -6,73 +6,100 @@ import {
   CardOrigin,
   Lorebook,
   LorebookEntry,
-  createEmptyCard,
   createEmptyLorebookEntry,
 } from '../card';
 import {
+  GLOSSARY_NAMESPACE,
   GlossaryTerm,
+  TermOrigin,
   TranslationMeta,
+  createTerm,
   createTranslationMeta,
+  isDecided,
   mergeTerms,
-  parseSectionPath,
   readTranslationMeta,
   seedTerms,
+  translatedKeysFor,
   writeTranslationMeta,
 } from '../glossary';
-
-/**
- * The other version of one section: what pressing revert would put back.
- *
- * Per section rather than per card, because that is the shape of the problem. A
- * run of twenty sections comes back with nineteen good ones and a refusal
- * written over the twentieth, and what is wanted is that one entry back, not
- * the other nineteen thrown away.
- *
- * A swap rather than a one-way restore: reverting stores whatever was on the
- * card as the new `other`, so pressing again brings the translation back and a
- * mis-click costs nothing. It also means an edit made after the run is not lost
- * by reverting — it becomes the thing revert would return to.
- */
-export interface SectionRevert {
-  other: string;
-  /** Whether the card currently shows the pre-translation text, for the label. */
-  reverted: boolean;
-}
+import {
+  SectionId,
+  SectionIds,
+  Swap,
+  TextsById,
+  afterLanding,
+  entryAt,
+  identify,
+  originals,
+  pathOf,
+  readSection,
+  restoreSections,
+  swapPrevious,
+  swapSource,
+  swapped,
+  withNew,
+  without,
+  writeSection,
+} from './sections';
+import type { Draft } from '../lib/draft';
 
 export interface CardState {
-  model: CardModel | null;
+  model: CardModel;
   /** Original PNG bytes, reused verbatim when exporting so artwork is untouched. */
   imageBytes: Uint8Array | null;
+  /** What it was read out of. Null for a blank card, and for one back from a draft. */
   origin: CardOrigin | null;
   warnings: string[];
+  /** Edited since it was opened, so there is a draft of it. */
   dirty: boolean;
+  /** There is a file of it as it stands. */
+  exported: boolean;
   /**
-   * The working copy of what is also written into `model.fields.extensions`.
+   * What `model.fields.extensions` carries, as it is being typed.
    *
-   * Both are kept in step by `withGlossary`, which is the only thing that
-   * changes either. The card stays the single source of truth — so the draft
-   * and every export carry the glossary without any extra plumbing — while this
-   * saves the viewer from reparsing the extensions object on every render.
+   * The card is what a draft and every export take the glossary from, and it
+   * holds it trimmed and stripped of defaults. Reading that back at every
+   * keystroke would eat the space somebody just typed, hence the second copy.
+   * `withFields` keeps the two in step, whichever way the card was changed.
    */
   glossary: TranslationMeta;
-  /** By section path. Written when a translation lands; dropped with the card. */
-  reverts: Record<string, SectionRevert>;
+  /** Which section is which, however they are moved. In step with the card's lists. */
+  ids: SectionIds;
+  /** What each translated section keeps besides the text on the card. */
+  texts: TextsById;
+  /** What the character was called before anybody renamed it. Empty on a new card. */
+  originalName: string;
 }
 
 export type KeyField = 'keys' | 'secondary_keys';
 
+/**
+ * The fields that can be replaced whole. The two lists cannot: every greeting
+ * and entry has an identity, and swapping the array out from under them would
+ * leave the identities describing a card that is no longer there.
+ */
+export type EditableField = Exclude<keyof CardFields, 'alternate_greetings' | 'character_book'>;
+
+type Extensions = CardFields['extensions'];
+
 export type CardAction =
-  | { type: 'load'; model: CardModel; imageBytes?: Uint8Array; origin: CardOrigin; warnings: string[] }
-  | {
-      type: 'restore';
-      model: CardModel;
-      imageBytes?: Uint8Array;
-      reverts?: Record<string, SectionRevert>;
-    }
-  | { type: 'revert'; path: string }
-  | { type: 'setField'; key: keyof CardFields; value: CardFields[keyof CardFields] }
-  /** Write back to whatever `cardSections` called `path`. Unknown paths are ignored. */
-  | { type: 'section.set'; path: string; value: string; previous?: string }
+  | { type: 'setField'; key: EditableField; value: CardFields[EditableField] }
+  /**
+   * A translation of `source`, arriving for a section that read `over` when it
+   * was sent. Dropped if the section is gone or reads differently by now: what
+   * somebody typed in the meantime outranks it.
+   */
+  | { type: 'section.landed'; id: SectionId; over: string; source: string; text: string }
+  /** Between the original and the translation. */
+  | { type: 'section.revert'; id: SectionId }
+  /** Between the translation and the one the last run replaced. */
+  | { type: 'section.previous'; id: SectionId }
+  /**
+   * The raw extensions, edited by hand from how they read when the editing began.
+   * Only what was changed is taken over: the glossary lives in there too, and a
+   * translation may have added to it meanwhile.
+   */
+  | { type: 'extensions.edit'; from: Extensions; to: Extensions }
   | { type: 'greeting.set'; index: number; value: string }
   | { type: 'greeting.add' }
   | { type: 'greeting.remove'; index: number }
@@ -81,11 +108,13 @@ export type CardAction =
   | { type: 'lore.remove'; index: number }
   | { type: 'lore.patch'; index: number; patch: Partial<LorebookEntry> }
   | { type: 'lore.addKeys'; index: number; field: KeyField; raw: string }
-  /** Appends already-split keys — translated terms may contain a comma. */
-  | { type: 'lore.addKeyList'; index: number; field: KeyField; keys: string[] }
+  /**
+   * Appends already-split keys — translated terms may contain a comma. By
+   * identity, because they are worked out for an entry that may have moved.
+   */
+  | { type: 'lore.addKeyList'; id: SectionId; field: KeyField; keys: string[] }
   | { type: 'lore.removeKey'; index: number; field: KeyField; keyIndex: number }
-  | { type: 'lore.patchBook'; patch: Partial<Lorebook> }
-  | { type: 'glossary.set'; meta: TranslationMeta }
+  | { type: 'lore.patchBook'; patch: Partial<Omit<Lorebook, 'entries'>> }
   | { type: 'glossary.merge'; terms: GlossaryTerm[] }
   | { type: 'glossary.seed' }
   | { type: 'glossary.addTerm'; term: GlossaryTerm }
@@ -95,18 +124,8 @@ export type CardAction =
   | { type: 'glossary.setLangs'; sourceLang?: string; targetLang?: string }
   | { type: 'glossary.clear' }
   | { type: 'replaceImage'; bytes: Uint8Array }
-  | { type: 'dismissWarnings' }
-  | { type: 'reset' };
-
-export const initialCardState: CardState = {
-  model: null,
-  imageBytes: null,
-  origin: null,
-  warnings: [],
-  dirty: false,
-  glossary: createTranslationMeta(),
-  reverts: {},
-};
+  | { type: 'exported' }
+  | { type: 'dismissWarnings' };
 
 /** Splitting on both ASCII and full-width separators; card authors use either. */
 export function splitKeys(raw: string): string[] {
@@ -116,12 +135,22 @@ export function splitKeys(raw: string): string[] {
     .filter((key) => key !== '');
 }
 
+/**
+ * The card with some fields replaced. Everything that changes a field ends up here.
+ *
+ * The glossary is one of them, so whoever replaces the extensions, for whatever
+ * reason, may have replaced it: the working copy is then read from the card again.
+ */
 function withFields(state: CardState, fields: Partial<CardFields>): CardState {
-  if (!state.model) return state;
+  const model = { ...state.model, fields: { ...state.model.fields, ...fields } };
+  const block = ({ extensions }: CardFields) => extensions[GLOSSARY_NAMESPACE];
+  const same = block(model.fields) === block(state.model.fields);
   return {
     ...state,
-    model: { ...state.model, fields: { ...state.model.fields, ...fields } },
+    model,
+    glossary: same ? state.glossary : hydrate(model),
     dirty: true,
+    exported: false,
   };
 }
 
@@ -130,12 +159,10 @@ function emptyBook(): Lorebook {
 }
 
 function withEntries(state: CardState, update: (entries: LorebookEntry[]) => LorebookEntry[]): CardState {
-  if (!state.model) return state;
   const book = state.model.fields.character_book ?? emptyBook();
   return withFields(state, { character_book: { ...book, entries: update(book.entries) } });
 }
 
-/** Append keys the entry does not already carry. */
 /**
  * Append the keys this entry does not already carry.
  *
@@ -166,59 +193,46 @@ function appendKeys(entry: LorebookEntry, field: KeyField, keys: string[]): Lore
   return added.length === 0 ? entry : { ...entry, [field]: [...current, ...added] };
 }
 
-/**
- * The one place the glossary changes, so the working copy and the copy on the
- * card cannot drift apart.
- */
-/**
- * One section's text, or null when the path names nothing on this card.
- *
- * Shared by the write and the revert so they cannot disagree about what a path
- * points at — a revert that read a different field than the translation wrote
- * would put the wrong text in the wrong place.
- */
-export function sectionText(fields: CardFields, path: string): string | null {
-  const target = parseSectionPath(path);
-  if (!target) return null;
-
-  if (target.kind === 'field') {
-    const value = fields[target.key];
-    return typeof value === 'string' ? value : null;
-  }
-  if (target.kind === 'greeting') {
-    return fields.alternate_greetings[target.index] ?? null;
-  }
-  return fields.character_book?.entries[target.index]?.content ?? null;
+/** Drop what a section kept, once the section itself is gone. */
+function withoutTexts(texts: TextsById, id: SectionId): TextsById {
+  if (!(id in texts)) return texts;
+  const { [id]: _, ...rest } = texts;
+  return rest;
 }
 
-/** Write one section by path, leaving the revert record to the caller. */
-function setSection(state: CardState, path: string, value: string): CardState {
-  const target = parseSectionPath(path);
-  if (!target || !state.model) return state;
+/** Put a swap's text on the card and its record beside it. */
+function withSwap(
+  state: CardState,
+  id: SectionId,
+  swap: (texts: TextsById[string], onCard: string) => Swap | null,
+): CardState {
+  const texts = state.texts[id];
+  const path = pathOf(state.ids, id);
+  if (!texts || path === null) return state;
 
-  if (target.kind === 'field') {
-    return withFields(state, { [target.key]: value } as Partial<CardFields>);
-  }
+  const onCard = readSection(state.model.fields, path);
+  const result = onCard === null ? null : swap(texts, onCard);
+  if (!result) return state;
 
-  if (target.kind === 'greeting') {
-    const greetings = state.model.fields.alternate_greetings;
-    // A path can outlive the entry it named, so an index that no longer exists
-    // is dropped rather than growing a sparse array.
-    if (target.index < 0 || target.index >= greetings.length) return state;
-    const next = [...greetings];
-    next[target.index] = value;
-    return withFields(state, { alternate_greetings: next });
-  }
-
-  const entries = state.model.fields.character_book?.entries ?? [];
-  if (target.index < 0 || target.index >= entries.length) return state;
-  return withEntries(state, (current) =>
-    current.map((entry, i) => (i === target.index ? { ...entry, content: value } : entry)),
-  );
+  return {
+    ...withSection(state, path, result.onCard),
+    texts: { ...state.texts, [id]: result.texts },
+  };
 }
 
+/** The card with one section's text replaced, and whatever hangs on that text along with it. */
+const withSection = (
+  state: CardState,
+  path: string,
+  text: string,
+  by?: NameChosenBy,
+): CardState =>
+  path === 'name'
+    ? withName(state, text, by)
+    : withFields(state, writeSection(state.model.fields, path, text));
+
+/** The glossary as it was typed or decided, and its stored form on the card. */
 function withGlossary(state: CardState, meta: TranslationMeta): CardState {
-  if (!state.model) return state;
   return {
     ...withFields(state, { extensions: writeTranslationMeta(state.model.fields, meta) }),
     glossary: meta,
@@ -234,104 +248,240 @@ function withTerms(state: CardState, update: (terms: GlossaryTerm[]) => Glossary
 const hydrate = (model: CardModel): TranslationMeta =>
   readTranslationMeta(model.fields) ?? createTranslationMeta();
 
+const sameName = (a: string, b: string): boolean =>
+  a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** What the name on this card was translated from, or the name itself. */
+function nameBefore(model: CardModel): string {
+  const name = model.fields.name.trim();
+  const renamed = hydrate(model).glossary.find(
+    (term) => name !== '' && !term.keepOriginal && sameName(term.target, name),
+  );
+  return renamed?.source ?? name;
+}
+
+type NameChosenBy = Extract<TermOrigin, 'manual' | 'ai'>;
+
+/**
+ * The card under a new name.
+ *
+ * Typing one in is how a character gets renamed, and `{{char}}` follows by
+ * itself. Prose that spells the old name out does not, and a model left to
+ * itself may well transliterate it into a third. So the new name goes into the
+ * glossary as what the old one becomes, and every pass takes it from there.
+ *
+ * This runs on every keystroke: whatever it wrote for the previous one is its
+ * own to change or take back. A name a model chose does no more than that, so it
+ * cannot overrule what somebody put in the glossary.
+ */
+function withName(state: CardState, name: string, by: NameChosenBy = 'manual'): CardState {
+  const was = state.originalName;
+  const next = { ...withFields(state, { name }), texts: withOldName(state.texts, was, name) };
+  if (was === '') return next;
+
+  const now = name.trim();
+  const term = state.glossary.glossary.find(({ source }) => sameName(source, was));
+  if (term?.locked) return next;
+  const own = !term || (!term.keepOriginal && sameName(term.target, state.model.fields.name));
+
+  // `Kassia v2` is a label on the same name, not another one.
+  if (now !== '' && !now.toLowerCase().includes(was.toLowerCase())) {
+    if (by === 'ai' && term && isDecided(term) && !own) return next;
+    const settled: GlossaryTerm = {
+      ...(term ?? createTerm({ source: was, kind: 'person' })),
+      target: now,
+      keepOriginal: false,
+      origin: by,
+    };
+    return withTerms(next, (terms) =>
+      term ? terms.map((old) => (old === term ? settled : old)) : [...terms, settled],
+    );
+  }
+
+  if (!term || !own) return next;
+  // An emptied box is usually on its way to another name, so the aliases stay.
+  const keep = now === '' || term.aliases.length > 0;
+  return withTerms(next, (terms) =>
+    terms.flatMap((old) => (old !== term ? [old] : keep ? [{ ...old, target: '' }] : [])),
+  );
+}
+
+/**
+ * The way back to the old name.
+ *
+ * Every other section gets one by being translated. A character is as often
+ * renamed by hand, and that is as much a translation of the name as any.
+ */
+function withOldName(texts: TextsById, was: string, name: string): TextsById {
+  const { name: kept } = texts;
+  const same = name.trim() === was;
+  if (!kept) return same || was === '' ? texts : { ...texts, name: { source: was } };
+  const nothingElse = !kept.written && !kept.parked && !kept.previous;
+  return same && nothingElse ? withoutTexts(texts, 'name') : texts;
+}
+
+/** What the character was called before it was renamed, or null if it was not. */
+export function renamedFrom({ model, glossary, originalName }: CardState): string | null {
+  const { name } = model.fields;
+  const renamed = glossary.glossary.some(
+    (term) =>
+      !term.keepOriginal && sameName(term.source, originalName) && sameName(term.target, name),
+  );
+  return renamed && name.trim() !== '' && !sameName(name, originalName) ? originalName : null;
+}
+
+/** A card as it was read from a file, or a new one. */
+export function openCard({
+  model,
+  imageBytes,
+  origin = null,
+  warnings = [],
+}: Pick<CardState, 'model'> &
+  Partial<Pick<CardState, 'origin' | 'warnings'>> & { imageBytes?: Uint8Array }): CardState {
+  const originalName = nameBefore(model);
+  return {
+    model,
+    imageBytes: imageBytes ?? null,
+    origin,
+    warnings,
+    dirty: false,
+    exported: false,
+    // Reading the glossary back off the card is what stops the names drifting
+    // between one editing session and the next.
+    glossary: hydrate(model),
+    ids: identify(model.fields),
+    texts: withOldName({}, originalName, model.fields.name),
+    originalName,
+  };
+}
+
+/** A card picked up where its draft left off. */
+export function reopenDraft({
+  model,
+  imageBytes,
+  sections,
+  reverts,
+  exported = false,
+}: Omit<Draft, 'savedAt'>): CardState {
+  const card = openCard({ model, imageBytes });
+  // Carried through the draft, so closing the tab after a bad run is not itself
+  // the thing that makes it permanent.
+  const { ids, texts } = restoreSections(model.fields, sections, reverts);
+  return {
+    ...card,
+    ids,
+    texts: withOldName(texts, card.originalName, model.fields.name),
+    dirty: true,
+    exported,
+  };
+}
+
+/**
+ * What closing this card would lose for good. An export carries the card, and its
+ * glossary unless that was left out on purpose, but never the originals: those
+ * only live in the draft.
+ */
+export function lostByLeaving({ dirty, exported, texts }: CardState): 'work' | 'originals' | null {
+  if (!dirty) return null;
+  if (!exported) return 'work';
+  return Object.keys(texts).length > 0 ? 'originals' : null;
+}
+
 export function cardReducer(state: CardState, action: CardAction): CardState {
   switch (action.type) {
-    case 'load':
-      return {
-        model: action.model,
-        imageBytes: action.imageBytes ?? null,
-        origin: action.origin,
-        warnings: action.warnings,
-        dirty: false,
-        // Reading the glossary back off the card is what stops the names
-        // drifting between one editing session and the next.
-        glossary: hydrate(action.model),
-        // Paths into the card that was open before this one would put its text
-        // into a card it never belonged to.
-        reverts: {},
-      };
+    case 'setField':
+      if (action.key === 'name') return withName(state, action.value as string);
+      return withFields(state, { [action.key]: action.value } as Partial<CardFields>);
 
-    case 'restore':
-      return {
-        model: action.model,
-        imageBytes: action.imageBytes ?? null,
-        origin: null,
-        warnings: [],
-        dirty: true,
-        glossary: hydrate(action.model),
-        // Carried through the draft, so closing the tab after a bad run is not
-        // itself the thing that makes it permanent.
-        reverts: action.reverts ?? {},
-      };
-
-    case 'revert': {
-      const point = state.reverts[action.path];
-      if (!state.model || !point) return state;
-
-      const current = sectionText(state.model.fields, action.path);
-      if (current === null) return state;
+    case 'section.landed': {
+      const path = pathOf(state.ids, action.id);
+      if (path === null) return state;
+      if (readSection(state.model.fields, path) !== action.over) return state;
 
       return {
-        ...setSection(state, action.path, point.other),
-        reverts: {
-          ...state.reverts,
-          // What was on the card becomes the way back, so this is reversible
-          // however many times it is pressed.
-          [action.path]: { other: current, reverted: !point.reverted },
+        ...withSection(state, path, action.text, 'ai'),
+        texts: {
+          ...state.texts,
+          [action.id]: afterLanding(
+            state.texts[action.id],
+            action.over,
+            action.source,
+            action.text,
+          ),
         },
       };
     }
 
-    case 'setField':
-      return withFields(state, { [action.key]: action.value } as Partial<CardFields>);
+    case 'section.revert':
+      return withSwap(state, action.id, swapSource);
 
-    case 'section.set': {
-      const written = setSection(state, action.path, action.value);
-      // Unchanged means the path named nothing, so there is nothing to offer
-      // back either.
-      if (written === state || action.previous === undefined) return written;
+    case 'section.previous':
+      return withSwap(state, action.id, swapPrevious);
 
-      // Only a translation passes `previous`. A typed edit does not, and must
-      // not overwrite the way back to what was there before the run.
-      return {
-        ...written,
-        reverts: { ...written.reverts, [action.path]: { other: action.previous, reverted: false } },
-      };
+    case 'extensions.edit': {
+      const { from, to } = action;
+      const same = (key: string) => JSON.stringify(from[key]) === JSON.stringify(to[key]);
+      const changed = [...new Set([...Object.keys(from), ...Object.keys(to)])].filter(
+        (key) => !same(key),
+      );
+      if (changed.length === 0) return state;
+
+      const extensions = { ...state.model.fields.extensions };
+      for (const key of changed) {
+        if (key in to) extensions[key] = to[key];
+        else delete extensions[key];
+      }
+      return withFields(state, { extensions });
     }
 
     case 'greeting.set': {
-      if (!state.model) return state;
       const next = [...state.model.fields.alternate_greetings];
       next[action.index] = action.value;
       return withFields(state, { alternate_greetings: next });
     }
 
     case 'greeting.add':
-      if (!state.model) return state;
-      return withFields(state, {
-        alternate_greetings: [...state.model.fields.alternate_greetings, ''],
-      });
+      return {
+        ...withFields(state, {
+          alternate_greetings: [...state.model.fields.alternate_greetings, ''],
+        }),
+        ids: withNew(state.ids, 'greeting'),
+      };
 
     case 'greeting.remove':
-      if (!state.model) return state;
-      return withFields(state, {
-        alternate_greetings: state.model.fields.alternate_greetings.filter((_, i) => i !== action.index),
-      });
+      return {
+        ...withFields(state, {
+          alternate_greetings: state.model.fields.alternate_greetings.filter(
+            (_, i) => i !== action.index,
+          ),
+        }),
+        ids: without(state.ids, 'greeting', action.index),
+        texts: withoutTexts(state.texts, state.ids.greetings[action.index]),
+      };
 
     case 'greeting.move': {
-      if (!state.model) return state;
       const next = [...state.model.fields.alternate_greetings];
       const target = action.index + action.direction;
       if (target < 0 || target >= next.length) return state;
       [next[action.index], next[target]] = [next[target], next[action.index]];
-      return withFields(state, { alternate_greetings: next });
+      return {
+        ...withFields(state, { alternate_greetings: next }),
+        ids: swapped(state.ids, 'greeting', action.index, target),
+      };
     }
 
     case 'lore.add':
-      return withEntries(state, (entries) => [...entries, createEmptyLorebookEntry(entries.length)]);
+      return {
+        ...withEntries(state, (entries) => [...entries, createEmptyLorebookEntry(entries.length)]),
+        ids: withNew(state.ids, 'lore'),
+      };
 
     case 'lore.remove':
-      return withEntries(state, (entries) => entries.filter((_, i) => i !== action.index));
+      return {
+        ...withEntries(state, (entries) => entries.filter((_, i) => i !== action.index)),
+        ids: without(state.ids, 'lore', action.index),
+        texts: withoutTexts(state.texts, state.ids.lore[action.index]),
+      };
 
     case 'lore.patch':
       return withEntries(state, (entries) =>
@@ -345,12 +495,15 @@ export function cardReducer(state: CardState, action: CardAction): CardState {
         ),
       );
 
-    case 'lore.addKeyList':
+    case 'lore.addKeyList': {
+      const index = state.ids.lore.indexOf(action.id);
+      if (index < 0) return state;
       return withEntries(state, (entries) =>
         entries.map((entry, i) =>
-          i === action.index ? appendKeys(entry, action.field, action.keys) : entry,
+          i === index ? appendKeys(entry, action.field, action.keys) : entry,
         ),
       );
+    }
 
     case 'lore.removeKey':
       return withEntries(state, (entries) =>
@@ -362,13 +515,9 @@ export function cardReducer(state: CardState, action: CardAction): CardState {
       );
 
     case 'lore.patchBook': {
-      if (!state.model) return state;
       const book = state.model.fields.character_book ?? emptyBook();
       return withFields(state, { character_book: { ...book, ...action.patch } });
     }
-
-    case 'glossary.set':
-      return withGlossary(state, action.meta);
 
     case 'glossary.merge':
       // `mergeTerms` decides what wins, so an AI pass fills blanks without
@@ -376,9 +525,9 @@ export function cardReducer(state: CardState, action: CardAction): CardState {
       return withTerms(state, (terms) => mergeTerms(terms, action.terms));
 
     case 'glossary.seed': {
-      const { model } = state;
-      if (!model) return state;
-      return withTerms(state, (terms) => mergeTerms(terms, seedTerms(model.fields)));
+      // Names are taken as they were written, whatever has been translated since.
+      const seeds = seedTerms(originals(state.model.fields, state));
+      return withTerms(state, (terms) => mergeTerms(terms, seeds));
     }
 
     case 'glossary.addTerm':
@@ -419,38 +568,77 @@ export function cardReducer(state: CardState, action: CardAction): CardState {
     case 'replaceImage':
       // Only the artwork changes. The previous build routed this through the
       // full import path, which reparsed the file and wiped every edit.
-      return { ...state, imageBytes: action.bytes, dirty: true };
+      return { ...state, imageBytes: action.bytes, dirty: true, exported: false };
+
+    case 'exported':
+      return { ...state, exported: true };
 
     case 'dismissWarnings':
       return { ...state, warnings: [] };
-
-    case 'reset':
-      return initialCardState;
   }
 }
 
-export function useCardStore() {
-  const [state, dispatch] = useReducer(cardReducer, initialCardState);
-
-  const actions = useMemo(
-    () => ({
-      load: (model: CardModel, origin: CardOrigin, warnings: string[], imageBytes?: Uint8Array) =>
-        dispatch({ type: 'load', model, origin, warnings, imageBytes }),
-      restore: (
-        model: CardModel,
-        imageBytes?: Uint8Array,
-        reverts?: Record<string, SectionRevert>,
-      ) => dispatch({ type: 'restore', model, imageBytes, reverts }),
-      revert: (path: string) => dispatch({ type: 'revert', path }),
-      setField: <K extends keyof CardFields>(key: K, value: CardFields[K]) =>
-        dispatch({ type: 'setField', key, value }),
-      startBlank: () => dispatch({ type: 'load', model: createEmptyCard(), origin: 'json', warnings: [] }),
-      dispatch,
-    }),
-    [],
-  );
-
-  const reset = useCallback(() => dispatch({ type: 'reset' }), []);
-
-  return { state, actions, reset, dispatch };
+/**
+ * One open card, readable the moment it changes.
+ *
+ * A translation finishes between renders, writes itself onto the card and has to
+ * read the result back to know what to do next. State that only exists inside a
+ * render cannot answer that, so it lives here and React watches it.
+ *
+ * The next card gets a store of its own. Closing this one takes everything about
+ * it along, and what arrives for it afterwards has nowhere else to go.
+ */
+export interface CardStore {
+  /** Tells one opening from the next, even of the same card. */
+  readonly id: number;
+  getState(): CardState;
+  dispatch(action: CardAction): void;
+  subscribe(listener: () => void): () => void;
 }
+
+let opened = 0;
+
+export function createCardStore(card: CardState): CardStore {
+  let state = card;
+  const listeners = new Set<() => void>();
+
+  return {
+    id: ++opened,
+    getState: () => state,
+    dispatch(action) {
+      const next = cardReducer(state, action);
+      if (next === state) return;
+      state = next;
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+}
+
+/**
+ * Give an entry the translated forms of its own keys. Returns how many it lacked.
+ *
+ * Added, never swapped in: the original key still has to match for whoever reads
+ * the card in the language it was written in.
+ */
+export function addTermKeys(store: CardStore, id: SectionId, terms: GlossaryTerm[]): number {
+  const { model, ids } = store.getState();
+  const path = pathOf(ids, id);
+  const entry = path !== null ? entryAt(model.fields, path) : undefined;
+  if (!entry) return 0;
+
+  let added = 0;
+  for (const field of ['keys', 'secondary_keys'] as const) {
+    const keys = translatedKeysFor(entry[field] ?? [], terms);
+    if (keys.length === 0) continue;
+    store.dispatch({ type: 'lore.addKeyList', id, field, keys });
+    added += keys.length;
+  }
+  return added;
+}
+
+export const useCardState = (store: CardStore): CardState =>
+  useSyncExternalStore(store.subscribe, store.getState);

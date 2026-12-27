@@ -95,7 +95,7 @@ describe('parseJsonLoose', () => {
       expect.unreachable('should have thrown');
     } catch (error) {
       expect(error).toBeInstanceOf(ProviderError);
-      // Malformed output is usually fixed by asking again, so `chatWithRetry`
+      // Malformed output is usually fixed by asking again, so `ask.ts`
       // should be allowed to.
       expect((error as ProviderError).retryable).toBe(true);
       expect((error as ProviderError).message).toContain('抽取專有名詞');
