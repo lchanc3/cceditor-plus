@@ -3,6 +3,16 @@ import { ProviderError } from './types';
 /** How the common endpoints word a content-policy rejection in an error body. */
 const CONTENT_POLICY = /content[_ -]?(?:filter|policy)|responsible ?ai|safety/i;
 
+/**
+ * What to do about the two refusals a new key runs into. The endpoint's own
+ * words are kept, but some of them are no help: NanoGPT calls a mistyped key an
+ * "Invalid session".
+ */
+const ADVICE: Partial<Record<number, string>> = {
+  401: '（請檢查「API 設定」裡的 API Key）',
+  402: '（帳戶餘額不足，請先儲值，或改用方案有包含的模型）',
+};
+
 /** HTTP statuses worth retrying: rate limits and transient server errors. */
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
@@ -37,15 +47,18 @@ export async function requestJson<T>(
 
   if (!response.ok) {
     const retryAfterMs = parseRetryAfter(response.headers.get('Retry-After'));
-    const detail = extractError(body);
-    throw new ProviderError(`${context}失敗（HTTP ${response.status}）：${detail}`, {
+    const { detail, code } = extractError(body);
+    const advice = ADVICE[response.status] ?? '';
+    throw new ProviderError(`${context}失敗（HTTP ${response.status}）：${detail}${advice}`, {
       status: response.status,
       retryable: RETRYABLE_STATUS.has(response.status),
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       // Azure OpenAI and several proxies report a blocked prompt as a 400
       // rather than a finish_reason. Recognising it keeps one blocked section
       // from being mistaken for a broken endpoint and stopping a whole run.
-      filtered: response.status === 400 && CONTENT_POLICY.test(detail),
+      filtered: response.status === 400 && CONTENT_POLICY.test(`${code} ${detail}`),
+      // Says no more about the other sections than a blocked one does.
+      tooLong: code === 'context_length_exceeded',
     });
   }
 
@@ -72,21 +85,23 @@ function parseRetryAfter(header: string | null): number | undefined {
   return Math.min(Math.max(at - Date.now(), 0), 300_000);
 }
 
-/** Pull the human-readable part out of the many error envelopes in the wild. */
-function extractError(body: string): string {
+/** Pull the readable part, and the code if there is one, out of the many envelopes in the wild. */
+function extractError(body: string): { detail: string; code: string } {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>;
     const error = parsed.error;
-    if (typeof error === 'string') return error;
+    if (typeof error === 'string') return { detail: error, code: '' };
     if (error && typeof error === 'object') {
-      const message = (error as Record<string, unknown>).message;
-      if (typeof message === 'string') return message;
+      const { message, code } = error as Record<string, unknown>;
+      if (typeof message === 'string') {
+        return { detail: message, code: typeof code === 'string' ? code : '' };
+      }
     }
-    if (typeof parsed.message === 'string') return parsed.message;
+    if (typeof parsed.message === 'string') return { detail: parsed.message, code: '' };
   } catch {
     /* fall through to the raw body */
   }
-  return body.slice(0, 300) || '（沒有錯誤內容）';
+  return { detail: body.slice(0, 300) || '（沒有錯誤內容）', code: '' };
 }
 
 /** Join a base URL and a path without doubling or dropping the slash. */

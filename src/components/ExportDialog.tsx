@@ -1,4 +1,4 @@
-import { FileJson, FileImage } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import {
@@ -17,6 +17,7 @@ import {
   writeTranslationMeta,
 } from '../glossary';
 import { downloadBytes, downloadText } from '../lib/download';
+import { cn } from '../lib/utils';
 import { Banner, Modal } from './ui';
 
 const SPEC_ORDER: ExportSpec[] = ['max', 'v3', 'v2', 'v1'];
@@ -32,11 +33,17 @@ export function ExportDialog({
   open,
   model,
   imageBytes,
+  translating,
+  onExported,
   onClose,
 }: {
   open: boolean;
   model: CardModel;
   imageBytes: Uint8Array | null;
+  /** Sections still being translated, which an export now would leave as they were. */
+  translating: number;
+  /** There is a file of the whole card now. */
+  onExported: () => void;
   onClose: () => void;
 }) {
   const [spec, setSpec] = useState<ExportSpec>('max');
@@ -69,6 +76,8 @@ export function ExportDialog({
   const exportJson = () => {
     try {
       downloadText(buildCardJson(stamped, spec), suggestFilename(stamped, 'json'));
+      // V1 has room for six fields, so most of the card is still only here.
+      if (spec !== 'v1') onExported();
       onClose();
     } catch (exportError) {
       setError((exportError as Error).message);
@@ -77,13 +86,14 @@ export function ExportDialog({
 
   const exportPng = () => {
     if (!imageBytes) {
-      setError('這張卡沒有圖片。請先用側邊欄的「換圖」掛上一張 PNG，或改為匯出 JSON。');
+      setError('這張卡沒有圖片。請先按卡圖的位置選一張 PNG，或改成匯出 JSON。');
       return;
     }
     try {
       // The PNG always carries both chara (V2) and ccv3 (V3), regardless of the
       // spec chosen above — that choice only affects the JSON output.
       downloadBytes(buildCardPng(stamped, imageBytes), suggestFilename(stamped, 'png'));
+      onExported();
       onClose();
     } catch (exportError) {
       setError((exportError as Error).message);
@@ -91,80 +101,97 @@ export function ExportDialog({
   };
 
   return (
-    <Modal open={open} title="匯出角色卡" onClose={onClose}>
+    <Modal
+      open={open}
+      title="匯出"
+      onClose={onClose}
+      footer={
+        <>
+          <button onClick={exportJson} className="btn-ghost">
+            下載 JSON
+          </button>
+          <button onClick={exportPng} disabled={!imageBytes} className="btn-primary">
+            下載 PNG
+          </button>
+        </>
+      }
+    >
+      {translating > 0 && (
+        <Banner tone="warn">
+          翻譯還在進行，還有 <span className="tabular-nums">{translating}</span>{' '}
+          段沒翻完。現在匯出的話，這幾段會是目前的內容；要完整的卡片請等翻譯結束。
+        </Banner>
+      )}
       {error && <Banner tone="error" onDismiss={() => setError('')}>{error}</Banner>}
-
-      <fieldset className="space-y-2">
-        <legend className="label">JSON 規格版本</legend>
-        {SPEC_ORDER.map((option) => (
-          <label
-            key={option}
-            className={`flex cursor-pointer gap-3 rounded border p-3 transition-colors ${
-              spec === option ? 'border-gold bg-gold/5' : 'border-line hover:border-line-bright'
-            }`}
-          >
-            <input
-              type="radio"
-              name="export-spec"
-              className="mt-1 size-4 shrink-0 accent-[#d4af37]"
-              checked={spec === option}
-              onChange={() => setSpec(option)}
-            />
-            <span className="min-w-0">
-              <span className="block text-sm font-bold">{SPEC_LABELS[option]}</span>
-              <span className="mt-1 block text-xs leading-relaxed text-dim">{SPEC_NOTES[option]}</span>
-            </span>
-          </label>
-        ))}
-      </fieldset>
 
       {glossaryOnCard && (
         <div className="space-y-2">
           <label
-            className={`flex gap-3 rounded border border-line p-3 ${
-              spec === 'v1' ? 'opacity-60' : 'cursor-pointer'
-            }`}
+            className={cn(
+              'flex gap-3 rounded-lg bg-page p-3',
+              spec === 'v1' ? 'opacity-60' : 'state',
+            )}
           >
             <input
               type="checkbox"
-              className="mt-1 size-4 shrink-0 accent-[#d4af37]"
+              className="mt-0.5 size-4.5 shrink-0 accent-accent"
               checked={includeGlossary}
               disabled={spec === 'v1'}
               onChange={(event) => setIncludeGlossary(event.target.checked)}
             />
             <span className="min-w-0">
-              <span className="block text-sm font-bold">將詞彙表寫入卡片</span>
+              <span className="block text-sm font-medium">把詞彙存進卡片</span>
               <span className="mt-1 block text-xs leading-relaxed text-dim">
-                存放在 <code className="text-gold">data.extensions</code>，SillyTavern 不會把它送進對話，
-                只佔檔案大小（約每個詞 107 bytes）。下次用 CCEditor+ 開這張卡會自動還原譯名。
+                譯名會跟著卡片走，下次用 CCEditor+ 打開就還在。聊天時不會用到，也不會影響角色。
               </span>
             </span>
           </label>
 
           {spec === 'v1' && (
             <Banner tone="warn">
-              V1 只有 6 個欄位、沒有 extensions，詞彙表無法隨這個 JSON 格式匯出。PNG 匯出不受影響。
+              V1 格式的 JSON 放不下詞彙。PNG 不受影響。
             </Banner>
           )}
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <button onClick={exportJson} className="btn-ghost">
-          <FileJson className="size-4" />
-          下載 JSON
-        </button>
-        <button onClick={exportPng} disabled={!imageBytes} className="btn-primary">
-          <FileImage className="size-4" />
-          下載 PNG
-        </button>
-      </div>
+      {!imageBytes && (
+        <p className="text-sm text-dim">這張卡沒有圖片，所以只能下載 JSON。按卡圖的位置可以選一張。</p>
+      )}
 
-      <p className="text-xs leading-relaxed text-dim">
-        PNG 一律同時寫入 <code className="text-gold">chara</code>（V2）與{' '}
-        <code className="text-gold">ccv3</code>（V3）兩個 chunk，舊工具讀前者、新工具讀後者，
-        並且會先移除卡片原有的舊 chunk，不會殘留過期資料。
-      </p>
+      <details className="group">
+        <summary className="state flex min-h-11 list-none items-center justify-between gap-2 rounded-lg text-sm text-accent">
+          JSON 的格式：{SPEC_LABELS[spec]}
+          <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
+        </summary>
+        <p className="mb-3 text-xs text-dim">
+          只影響 JSON。PNG 會同時寫入新舊兩種格式，哪個軟體都讀得到。
+        </p>
+        <fieldset className="space-y-2">
+          <legend className="sr-only">JSON 的格式</legend>
+          {SPEC_ORDER.map((option) => (
+            <label
+              key={option}
+              className={cn(
+                'state flex gap-3 rounded-lg p-3',
+                spec === option ? 'bg-accent-soft/60' : 'bg-page',
+              )}
+            >
+              <input
+                type="radio"
+                name="export-spec"
+                className="mt-0.5 size-4.5 shrink-0 accent-accent"
+                checked={spec === option}
+                onChange={() => setSpec(option)}
+              />
+              <span className="min-w-0">
+                <span className="block text-sm font-medium">{SPEC_LABELS[option]}</span>
+                <span className="mt-1 block text-xs leading-relaxed text-dim">{SPEC_NOTES[option]}</span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      </details>
     </Modal>
   );
 }

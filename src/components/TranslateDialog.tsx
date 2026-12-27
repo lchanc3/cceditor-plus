@@ -1,173 +1,217 @@
-import { Languages } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
-import type { CardSection, GlossaryReadiness, SectionGroup } from '../glossary';
-import { sectionGroup } from '../glossary';
+import type { SectionGroup } from '../glossary';
+import { cn } from '../lib/utils';
+import type { SectionId } from '../state/sections';
+import { BY_DEFAULT, CardPart, choose } from '../state/wholeCard';
 import { Banner, Modal } from './ui';
 
-/**
- * The order they appear in, and why each is or is not on by default.
- *
- * The two that default to off are the ones a translation can quietly break.
- * They are offered rather than hidden, because a translator working entirely
- * in one language may well want them.
- */
-const GROUPS: {
-  id: SectionGroup;
-  label: string;
-  hint?: string;
-  defaultOn: boolean;
-}[] = [
-  { id: 'core', label: '角色描述、性格、場景、開場白、對話範例', defaultOn: true },
-  { id: 'greetings', label: '其他開場白', defaultOn: true },
-  { id: 'lore', label: '世界書內容', defaultOn: true },
-  { id: 'notes', label: '作者備註', hint: '給讀者看的說明，不會進入對話。', defaultOn: true },
+/** In the order they are offered. Which are ticked to begin with is `BY_DEFAULT`. */
+const GROUPS: { id: SectionGroup; label: string; hint?: string }[] = [
+  { id: 'core', label: '角色描述、性格、場景、開場白、對話範例' },
+  { id: 'greetings', label: '其他開場白' },
+  { id: 'lore', label: '世界書' },
+  { id: 'notes', label: '作者備註', hint: '給使用者看的說明，不會進入對話。' },
   {
     id: 'name',
     label: '角色名稱',
-    hint: '{{char}} 的來源。翻譯它會連帶改變卡片上每一處巨集展開的結果。',
-    defaultOn: false,
+    hint: '已經自己取好名字的話不用勾。所有 {{char}} 都會跟著變。',
   },
   {
     id: 'directives',
-    label: '系統提示、歷史後指示',
-    hint: '寫給模型看的指令，不是給讀者看的文字。翻譯後可能失效。',
-    defaultOn: false,
+    label: '系統提示、歷史後指示、深度指令',
+    hint: '寫給模型看的指令，翻過可能就失效。',
   },
 ];
 
-export const defaultGroups = (): Record<SectionGroup, boolean> =>
-  Object.fromEntries(GROUPS.map((group) => [group.id, group.defaultOn])) as Record<
-    SectionGroup,
-    boolean
-  >;
+const ALL_GROUPS = Object.fromEntries(GROUPS.map((group) => [group.id, true])) as Record<
+  SectionGroup,
+  boolean
+>;
+
+const NO_REDO = { translated: false, touched: false };
+
+const REDO: { key: keyof typeof NO_REDO; label: string; hint: string }[] = [
+  {
+    key: 'translated',
+    label: '翻好的也重翻',
+    hint: '從原文再翻一次，現在的譯文會留在「上一版」。',
+  },
+  {
+    key: 'touched',
+    label: '改過或還原的也重翻',
+    hint: '同樣從原文翻。你改過的譯文會留在「上一版」，隨時可以換回來。',
+  },
+];
 
 export function TranslateDialog({
   open,
-  sections,
-  readiness,
+  parts,
+  terms,
+  undecided,
   onClose,
   onStart,
   onOpenGlossary,
 }: {
   open: boolean;
-  sections: CardSection[];
-  readiness: GlossaryReadiness;
+  /** The sections there are to choose from, those already on their way left out. */
+  parts: CardPart[];
+  /** How many terms the glossary has, and how many of them nobody has decided. */
+  terms: number;
+  undecided: number;
   onClose: () => void;
-  onStart: (paths: string[]) => void;
+  onStart: (ids: SectionId[]) => void;
   onOpenGlossary: () => void;
 }) {
-  const [enabled, setEnabled] = useState(defaultGroups);
+  const [groups, setGroups] = useState(BY_DEFAULT);
+  const [redo, setRedo] = useState(NO_REDO);
 
-  const counts = useMemo(() => {
-    const tally = {} as Record<SectionGroup, number>;
-    for (const section of sections) {
-      const group = sectionGroup(section.path);
-      tally[group] = (tally[group] ?? 0) + 1;
-    }
-    return tally;
-  }, [sections]);
+  // The groups are a preference. Going over finished work is a decision, and one
+  // made last time should not be waiting, ticked, the next time this opens.
+  useEffect(() => {
+    if (!open) setRedo(NO_REDO);
+  }, [open]);
 
-  const chosen = useMemo(
-    () => sections.filter((section) => enabled[sectionGroup(section.path)]).map((s) => s.path),
-    [sections, enabled],
+  const chosen = useMemo(() => choose(parts, { groups, ...redo }), [parts, groups, redo]);
+  // What each group would contribute if it were ticked, for the counts beside them.
+  const takenIn = useMemo(
+    () => new Set(choose(parts, { groups: ALL_GROUPS, ...redo })),
+    [parts, redo],
   );
 
-  // Entries that would come back translated but keep only their source-language
-  // keys — the failure that leaves a lorebook silently dead.
-  const uncovered = readiness.entriesWithKeys - readiness.entriesCovered;
-  const willTranslateLore = enabled.lore && (counts.lore ?? 0) > 0;
-
   return (
-    <Modal open={open} title="翻譯整張卡片" onClose={onClose}>
-      {readiness.terms === 0 ? (
-        <Banner tone="warn">
+    <Modal
+      open={open}
+      title="整卡翻譯"
+      onClose={onClose}
+      footer={
+        <>
+          <button onClick={onClose} className="btn-quiet">
+            取消
+          </button>
+          <button
+            onClick={() => onStart(chosen)}
+            disabled={chosen.length === 0}
+            className="btn-primary"
+          >
+            翻譯 {chosen.length} 段
+          </button>
+        </>
+      }
+    >
+      {(terms === 0 || undecided > 0) && (
+        <Banner tone="info">
           <div className="space-y-2">
-            <p>
-              詞彙表是空的，這次翻譯會逐段獨立進行——同一個專有名詞在不同段落可能被翻成不同名字。
-            </p>
-            {willTranslateLore && uncovered > 0 && (
+            {terms === 0 ? (
               <p>
-                而且 <span className="text-gold">{uncovered}</span> 條世界書的關鍵字不會加上譯詞。
-                關鍵字是拿去比對讀者輸入的文字的，條目翻成中文、關鍵字留在原文，這些條目就再也不會被觸發。
+                {parts.some((part) => part.group === 'lore') &&
+                  'AI 會先替世界書的關鍵字決定譯名，再開始翻。'}
+                人名和地名在不同段落可能翻得不一樣；想要統一，可以先到「詞彙」按「AI 掃描專有名詞」。
+              </p>
+            ) : (
+              <p>
+                有 <span className="tabular-nums">{undecided}</span>{' '}
+                個詞還沒決定譯名。這次用得到的 AI 會先決定好再開始翻；想自己決定的話，先到「詞彙」填好。
               </p>
             )}
-            <button onClick={onOpenGlossary} className="btn-quiet px-0">
-              先去「詞彙」分頁 →
+            <button onClick={onOpenGlossary} className="btn-base border border-accent">
+              先去「詞彙」
             </button>
           </div>
         </Banner>
-      ) : readiness.undecided > 0 ? (
-        <Banner tone="warn">
-          <div className="space-y-2">
-            <p>
-              詞彙表有 <span className="text-gold">{readiness.undecided}</span> 個詞還沒決定譯名，
-              這次翻譯不會用到它們（已決定的 {readiness.decided} 個會照常套用）。
-            </p>
-            {willTranslateLore && uncovered > 0 && (
-              <p>
-                另有 <span className="text-gold">{uncovered}</span> 條世界書的關鍵字拿不到譯詞，
-                翻譯後將無法被觸發。
-              </p>
-            )}
-            <button onClick={onOpenGlossary} className="btn-quiet px-0">
-              先去「詞彙」分頁按「AI 決定譯名」→
-            </button>
-          </div>
-        </Banner>
-      ) : null}
+      )}
 
       <fieldset className="space-y-2">
         <legend className="label">要翻譯的部分</legend>
         {GROUPS.map((group) => {
-          const count = counts[group.id] ?? 0;
+          const all = parts.filter((part) => part.group === group.id);
+          // Nothing of the kind on this card, and most cards are short.
+          if (all.length === 0) return null;
+          const count = all.filter((part) => takenIn.has(part.id)).length;
+          const skipped = all.length - count;
+          // The user has already said what the character is called.
+          if (group.id === 'name' && count === 0) return null;
           return (
-            <label
+            <Option
               key={group.id}
-              className={`flex gap-3 rounded border p-3 transition-colors ${
-                count === 0
-                  ? 'border-line opacity-40'
-                  : enabled[group.id]
-                    ? 'cursor-pointer border-gold bg-gold/5'
-                    : 'cursor-pointer border-line hover:border-line-bright'
-              }`}
-            >
-              <input
-                type="checkbox"
-                className="mt-0.5 size-4 shrink-0 accent-[#d4af37]"
-                checked={enabled[group.id] && count > 0}
-                disabled={count === 0}
-                onChange={(event) =>
-                  setEnabled((prev) => ({ ...prev, [group.id]: event.target.checked }))
-                }
-              />
-              <span className="min-w-0">
-                <span className="block text-sm">
-                  {group.label}
-                  <span className="ml-2 text-xs text-dim tabular-nums">{count} 段</span>
-                </span>
-                {group.hint && (
-                  <span className="mt-1 block text-xs leading-relaxed text-dim">{group.hint}</span>
-                )}
-              </span>
-            </label>
+              label={group.label}
+              hint={group.hint}
+              count={
+                count === 0 && skipped > 0
+                  ? '都有譯文了'
+                  : `${count} 段${skipped > 0 ? `，另外 ${skipped} 段已有譯文` : ''}`
+              }
+              checked={groups[group.id] && count > 0}
+              disabled={count === 0}
+              onChange={(on) => setGroups((prev) => ({ ...prev, [group.id]: on }))}
+            />
           );
         })}
       </fieldset>
 
-      <div className="flex justify-end gap-3">
-        <button onClick={onClose} className="btn-ghost px-4">
-          取消
-        </button>
-        <button
-          onClick={() => onStart(chosen)}
-          disabled={chosen.length === 0}
-          className="btn-primary px-4"
-        >
-          <Languages className="size-4" />
-          翻譯 {chosen.length} 段
-        </button>
-      </div>
+      {parts.some((part) => part.standing !== 'untranslated' && groups[part.group]) && (
+        <fieldset className="space-y-2">
+          <legend className="label">已經有譯文的段落</legend>
+          {REDO.map(({ key, label, hint }) => {
+            const count = parts.filter(
+              (part) => part.standing === key && groups[part.group],
+            ).length;
+            if (count === 0) return null;
+            return (
+              <Option
+                key={key}
+                label={label}
+                hint={hint}
+                count={`${count} 段`}
+                checked={redo[key]}
+                onChange={(on) => setRedo((prev) => ({ ...prev, [key]: on }))}
+              />
+            );
+          })}
+        </fieldset>
+      )}
+
     </Modal>
+  );
+}
+
+function Option({
+  label,
+  hint,
+  count,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  count: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <label
+      className={cn(
+        'flex gap-3 rounded-lg p-3',
+        disabled ? 'opacity-60' : 'state',
+        checked ? 'bg-accent-soft/60' : 'bg-page',
+      )}
+    >
+      <input
+        type="checkbox"
+        className="mt-0.5 size-4.5 shrink-0 accent-accent"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span className="min-w-0">
+        <span className="block text-sm">
+          {label}
+          <span className="ml-2 text-xs text-dim tabular-nums">{count}</span>
+        </span>
+        {hint && <span className="mt-1 block text-xs leading-relaxed text-dim">{hint}</span>}
+      </span>
+    </label>
   );
 }

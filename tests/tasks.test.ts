@@ -10,17 +10,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CardFields, createEmptyCard, createEmptyLorebookEntry } from '../src/card';
 import {
+  ProviderError,
   cardContext,
   createRateGate,
   decideTranslations,
   extractTerms,
   reviewTranslations,
-  translateLoreKeys,
   sectionContext,
-  translateCard,
   translateText,
-} from '../src/ai/tasks';
-import { ChatMessage, ChatOptions, Provider, ProviderError } from '../src/ai/types';
+} from '../src/ai';
+import type { ChatMessage, ChatOptions, Provider } from '../src/ai';
 import { GlossaryTerm } from '../src/glossary';
 
 interface Call {
@@ -73,6 +72,25 @@ afterEach(() => {
 });
 
 describe('translateText prompt', () => {
+  it('has names put into the target language, with or without a glossary', async () => {
+    // Most cards have no lorebook and nobody has filled in a glossary, so this
+    // prompt is the only thing that says what to do with a name.
+    const { provider, calls } = fake('好');
+    await translateText(provider, 'Kassia went home.', options);
+    expect(system(calls[0])).toContain('人名、地名一律譯成繁體中文');
+    expect(system(calls[0])).toContain('音譯或意譯');
+  });
+
+  it('leaves the last word on a name to the glossary', async () => {
+    const { provider, calls } = fake('好');
+    await translateText(provider, 'Kassia went home.', {
+      ...options,
+      glossary: [term({ source: 'Kassia', keepOriginal: true })],
+    });
+    expect(system(calls[0])).toContain('Kassia => 保留原文');
+    expect(system(calls[0])).toContain('人名、地名也不例外');
+  });
+
   it('keeps the original instructions', async () => {
     const { provider, calls } = fake('譯文');
     await translateText(provider, 'Hello.', options);
@@ -81,6 +99,22 @@ describe('translateText prompt', () => {
     expect(system(calls[0])).toContain('{{char}}');
     expect(system(calls[0])).toContain('只允許輸出純粹的翻譯內容');
     expect(user(calls[0])).toContain('Hello.');
+  });
+
+  it('says who the character is under both names, since prose rarely uses the whole one', async () => {
+    const { provider, calls } = fake('好');
+    const glossary = [term({ source: 'Tamsin Vale', target: '塔姆辛·維爾' })];
+    const name = async (called: string) => {
+      const context = cardContext(card({ name: called }));
+      await translateText(provider, 'Tamsin waved.', { ...options, glossary, card: context });
+      return system(calls.at(-1)!);
+    };
+
+    // Whether the card has been renamed already or still goes by the old one.
+    for (const prompt of [await name('塔姆辛·維爾'), await name('Tamsin Vale')]) {
+      expect(prompt).toContain('原名「Tamsin Vale」，譯名已定為「塔姆辛·維爾」');
+    }
+    expect(await name('Somebody Else')).not.toContain('原名');
   });
 
   it('adds no glossary block when there is no glossary', async () => {
@@ -224,6 +258,15 @@ describe('the wrapper the model hands back', () => {
     expect(await translate('```\n"""\n譯文\n"""\n```')).toBe('譯文');
   });
 
+  it('takes off half a fence too, on a line of its own the source never had', async () => {
+    expect(await translate('第一行\n第二行\n"""')).toBe('第一行\n第二行');
+    expect(await translate('"""\n第一行\n第二行')).toBe('第一行\n第二行');
+
+    const { provider } = fake('他說：\n"""');
+    const own = await translateText(provider, 'He said:\n"""', { targetLang: '繁體中文' });
+    expect(own).toBe('他說：\n"""');
+  });
+
   it('leaves a """ that only opens, which is not a wrapper', async () => {
     // Nothing tells a half-wrapper apart from punctuation the text opens with,
     // so it stays where whoever reads the card can see it.
@@ -245,6 +288,110 @@ describe('the wrapper the model hands back', () => {
 
     expect(error).toBeInstanceOf(ProviderError);
     expect((error as ProviderError).filtered).toBe(true);
+  });
+});
+
+describe('reasoning the endpoint left in the reply', () => {
+  const draft = '塔姆辛守著鐘樓。\n她等著。';
+  const answer = '塔姆辛看守鐘樓。\n她在等。';
+  const source = 'Tamsin keeps the tower.\nShe waits.';
+  const translate = (reply: string, from = source) =>
+    translateText(fake(reply).provider, from, options);
+
+  it('keeps the answer and not the draft in front of it', async () => {
+    for (const reply of [
+      `<think>${draft}</think>\n${answer}`,
+      `${draft}\n</think>\n\n${answer}`,
+      `Let me think.\n</thinking>${answer}`,
+      `<think>One.</think>${draft}</think>${answer}`,
+    ]) {
+      expect(await translate(reply)).toBe(answer);
+    }
+  });
+
+  it('takes the fence off whichever way it was left around the tag', async () => {
+    // As a free model sent it: the draft fenced, the tag between two fences.
+    expect(await translate(`"""\n${draft}\n"""</think>"""\n${answer}\n"""`)).toBe(answer);
+    expect(await translate(`${draft}\n"""</think>"""\n${answer}`)).toBe(answer);
+  });
+
+  it('leaves the tags a card has of its own', async () => {
+    const own = 'Open with <think>a plan</think> and then speak.';
+    const kept = '先寫 <think>計畫</think> 再開口。';
+    expect(await translate(kept, own)).toBe(kept);
+    expect(await translate(`${kept}</think>${kept}`, own)).toBe(kept);
+    expect(await translate(`Hmm.</think>${kept}`, own)).toBe(kept);
+  });
+
+  it('asks again when the reasoning is all there is', async () => {
+    vi.useFakeTimers();
+    for (const reply of [`<think>${draft}</think>\n"""\n"""`, `<think>${draft}`]) {
+      const { provider, calls } = fake(reply, answer);
+      const asked = translateText(provider, source, options);
+      await vi.runAllTimersAsync();
+      expect(await asked).toBe(answer);
+      expect(calls).toHaveLength(2);
+    }
+  });
+
+  it('writes nothing when it never gets past the reasoning', async () => {
+    vi.useFakeTimers();
+    const failed = translate(`<think>${draft}`).catch((error) => error);
+    await vi.runAllTimersAsync();
+    expect(await failed).toBeInstanceOf(ProviderError);
+    expect((await failed).message).toContain('思考過程');
+  });
+
+  it('sees a refusal behind it', async () => {
+    const error = await translate('Not this one.</think>很抱歉，我無法翻譯這段內容。').catch((e) => e);
+    expect((error as ProviderError).filtered).toBe(true);
+  });
+
+  it('reads the list after it, not the one drafted in it', async () => {
+    const reply = '{"terms":[{"s":"Draft"}]}</think>{"terms":[{"s":"Tamsin"}]}';
+    const found = await extractTerms(fake(reply).provider, card({ description: source }), options);
+    expect(found.map((t) => t.source)).toEqual(['Tamsin']);
+  });
+});
+
+describe('an answer not worth keeping', () => {
+  const prose =
+    'Tamsin keeps the tower above the harbour, and has not slept a whole night since the bell ' +
+    'was taken down. Her brother brings her bread on market days and never stays for supper.';
+  const good = '塔姆辛看守港口上方的高塔，自從鐘被取下後，她沒睡過一夜好覺。弟弟在市集日替她送麵包，從不留下來吃晚飯。';
+  const broken = good.replace('麵', '\uFFFD');
+  const half = `塔姆辛看守港口上方的高塔。${prose}`;
+  const translate = async (...replies: string[]) => {
+    const { provider, calls } = fake(...replies);
+    vi.useFakeTimers();
+    const done = translateText(provider, prose, { targetLang: '繁體中文' });
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    return { text: await done, asked: calls.length };
+  };
+
+  it('is asked for again, whether left in English or with a character lost', async () => {
+    expect(await translate(half, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(prose, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(broken, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(good.replace('的高塔', '的の高塔'), good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(good)).toEqual({ text: good, asked: 1 });
+  });
+
+  it('is asked for again when it has the older sister as the younger', async () => {
+    const { provider, calls } = fake('他的妹妹在等。', '他的姐姐在等。');
+    vi.useFakeTimers();
+    const cast = 'Tamsin：女，Rook 的姐姐。';
+    const done = translateText(provider, 'His sister waits.', { targetLang: '繁體中文', cast });
+    await vi.runAllTimersAsync();
+    expect(await done).toBe('他的姐姐在等。');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('is better than none, and the least bad of them is kept', async () => {
+    expect(await translate(broken, half, half)).toEqual({ text: broken, asked: 3 });
+    expect(await translate(half, broken, half)).toEqual({ text: broken, asked: 3 });
+    expect(await translate(broken, '很抱歉，我無法翻譯這段內容。')).toEqual({ text: broken, asked: 2 });
   });
 });
 
@@ -278,6 +425,19 @@ describe('extractTerms', () => {
 
     expect(found.kind).toBe('other');
     expect(found.aliases).toEqual(['the Elder']);
+  });
+
+  it('does not read the creator notes, which credit people and sites outside the story', async () => {
+    const { provider, calls } = fake('{"terms":[]}');
+    const notes = 'Found on CardHarbour. Writer: ink_and_paper';
+    const fields = card({ description: 'Tamsin waits.', creator_notes: notes });
+    await extractTerms(provider, fields, options);
+    expect(user(calls[0])).toContain('Tamsin waits.');
+    expect(user(calls[0])).not.toContain('CardHarbour');
+
+    // Nothing else on the card, so nothing to ask about.
+    await extractTerms(provider, card({ creator_notes: notes }), options);
+    expect(calls).toHaveLength(1);
   });
 
   it('splits a long card into several requests and merges the results', async () => {
@@ -334,9 +494,9 @@ describe('extractTerms', () => {
 
 describe('refusals that arrive as an ordinary 200', () => {
   const long =
-    'The Order of the Sacred Shield keeps the cathedral, and its sisters walk the ' +
-    'walls at every hour of the night, watching the swamp for what crawls out of it. ' +
-    'The initiates are told nothing of what the matrons already know.';
+    'The Guild of the Patient Clocks keeps the observatory, and its keepers walk the ' +
+    'roof at every hour of the night, watching the sky for whatever moves across it. ' +
+    'The apprentices are told nothing of what the masters already know.';
 
   it('does not write a refusal into the card as though it were the translation', async () => {
     const { provider, calls } = fake("I'm sorry, but I can't help with that request.");
@@ -415,7 +575,7 @@ describe('refusals that arrive as an ordinary 200', () => {
     const source = `The scribe apologises for the translation, and asks to try again. ${long}`;
     const translated = Array.from(
       { length: 20 },
-      () => '很抱歉，抄寫員說，這份翻譯還要再等等，主母們尚未看過牆上那幾行字。',
+      () => '很抱歉，抄寫員說，這份翻譯還要再等等，師傅們尚未看過牆上那幾行字。',
     ).join('\n');
 
     const { provider } = fake(translated);
@@ -429,7 +589,7 @@ describe('refusals that arrive as an ordinary 200', () => {
     const source = Array.from({ length: 12 }, () => long).join('\n\n');
     const translated = Array.from(
       { length: 20 },
-      () => '很抱歉，姊妹們說，我們不能讓你進去，主母們早已把門閂上了，夜裡誰也不許靠近牆邊。',
+      () => '很抱歉，守夜人說，我們不能讓你進去，師傅們早已把門閂上了，夜裡誰也不許靠近屋頂。',
     ).join('\n');
 
     expect(translated.length).toBeGreaterThan(source.length * 0.25);
@@ -485,6 +645,20 @@ describe('decideTranslations', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('stores a name in traditional, whatever the model typed', async () => {
+    // Pinned into every prompt and added to the lorebook keys, one slip here
+    // would be repeated across the whole card.
+    const answer = '{"terms":[{"s":"Elder","t":"长老"}]}';
+    const elder = [term({ source: 'Elder' })];
+
+    const [decided] = await decideTranslations(fake(answer).provider, fields, elder, options);
+    expect(decided.target).toBe('長老');
+
+    const simplified = { targetLang: '简体中文' };
+    const [asked] = await decideTranslations(fake(answer).provider, fields, elder, simplified);
+    expect(asked.target).toBe('长老');
+  });
+
   it('leaves locked terms alone even when undecided', async () => {
     const { provider, calls } = fake('{"terms":[]}');
     await decideTranslations(provider, fields, [term({ source: 'Elder', locked: true })], options);
@@ -501,58 +675,58 @@ describe('decideTranslations', () => {
   });
 
   it('names the lorebook entry a term keys, which is what settles what it is', async () => {
-    // The real failure: a bare `church` was translated as a building on a card
-    // whose entry is called Church of the Eternal Light.
+    // The real failure: a bare `clocks` was translated as the objects on a card
+    // whose entry is called Guild of the Patient Clocks.
     const withBook = card({
-      description: 'The church has stood for three centuries.',
+      description: 'The clocks have kept watch for three centuries.',
       character_book: {
         name: '',
         extensions: {},
         entries: [
           {
             ...createEmptyLorebookEntry(0),
-            comment: 'Church of the Eternal Light',
-            keys: ['church', 'cathedral'],
-            content: 'The faith of the realm.',
+            comment: 'Guild of the Patient Clocks',
+            keys: ['clocks', 'observatory'],
+            content: 'Those who keep the hours.',
           },
           {
             ...createEmptyLorebookEntry(1),
-            comment: 'Cathedral of Divine Protection',
-            keys: ['cathedral'],
+            comment: 'Observatory of Distant Stars',
+            keys: ['observatory'],
             content: 'A building of white marble.',
           },
         ],
       },
     });
 
-    const { provider, calls } = fake('{"terms":[{"s":"church","t":"教會"}]}');
+    const { provider, calls } = fake('{"terms":[{"s":"clocks","t":"時鐘會"}]}');
     await decideTranslations(
       provider,
       withBook,
-      [term({ source: 'church' }), term({ source: 'cathedral' })],
+      [term({ source: 'clocks' }), term({ source: 'observatory' })],
       options,
     );
 
     const listed = user(calls[0]).split('\n');
-    expect(listed.find((line) => line.includes('church'))).toContain(
-      '世界書條目：Church of the Eternal Light',
+    expect(listed.find((line) => line.includes('clocks'))).toContain(
+      '世界書條目：Guild of the Patient Clocks',
     );
 
-    // `cathedral` keys both entries, so it names neither. Attributing it to
+    // `observatory` keys both entries, so it names neither. Attributing it to
     // whichever came first would be worse than saying nothing.
-    expect(listed.find((line) => line.startsWith('2. cathedral'))).not.toContain('世界書條目');
+    expect(listed.find((line) => line.startsWith('2. observatory'))).not.toContain('世界書條目');
   });
 
   it('keeps terms sharing a root in one request, however far apart they were', async () => {
-    // The real failure: keziah was kept in the source language in one batch
-    // while keziah's domain was translated in another, and no instruction could
+    // The real failure: kassia was kept in the source language in one batch
+    // while kassia's domain was translated in another, and no instruction could
     // have reconciled them because they were never seen together.
     const filler = Array.from({ length: 45 }, (_, i) => term({ source: `filler${i}` }));
     const glossary = [
-      term({ source: "keziah's domain" }),
+      term({ source: "kassia's domain" }),
       ...filler,
-      term({ source: 'keziah' }),
-      term({ source: "keziah's den" }),
+      term({ source: 'kassia' }),
+      term({ source: "kassia's den" }),
     ];
 
     const { provider, calls } = fake('{"terms":[]}');
@@ -560,11 +734,11 @@ describe('decideTranslations', () => {
 
     expect(calls.length).toBeGreaterThan(1);
 
-    const carrying = calls.filter((call) => /(^|\n)\d+\. keziah/m.test(user(call)));
+    const carrying = calls.filter((call) => /(^|\n)\d+\. kassia/m.test(user(call)));
     expect(carrying).toHaveLength(1);
 
     const listing = user(carrying[0]);
-    for (const source of ['keziah', "keziah's domain", "keziah's den"]) {
+    for (const source of ['kassia', "kassia's domain", "kassia's den"]) {
       expect(listing).toContain(source);
     }
   });
@@ -616,6 +790,17 @@ describe('decideTranslations', () => {
       .filter((line) => /^\d+\. /.test(line));
     expect(listed).toHaveLength(1);
     expect(listed[0]).toContain('Ashfall Keep');
+  });
+
+  it('has names translated, and only an abbreviation or a code kept as it is', async () => {
+    // A foreign name in the middle of a Chinese scene takes the reader out of it.
+    const { provider, calls } = fake('{"terms":[]}');
+    await decideTranslations(provider, card(), [term({ source: 'Kassia' })], options);
+
+    const prompt = system(calls[0]);
+    expect(prompt).toContain('人名、地名一律譯成繁體中文');
+    expect(prompt).toMatch(/只有本來就是縮寫或代號的詞才維持原文.*keep/);
+    expect(prompt).not.toContain('可以維持原文');
   });
 
   it('records a decision to keep the original', async () => {
@@ -677,6 +862,44 @@ describe('decideTranslations', () => {
     expect(decided[0].target).toBe('燼落堡');
   });
 
+  it('says what a lorebook key is for, since a trigger is not prose', async () => {
+    const { provider, calls } = fake('{"terms":[]}');
+    await decideTranslations(provider, fields, [term({ source: '7 yo' })], options);
+
+    expect(system(calls[0])).toContain('比對讀者輸入的文字');
+    expect(system(calls[0])).toContain('age: 7');
+  });
+
+  it('drops an explanation offered in place of a name', async () => {
+    // Written into an entry as a trigger, a sentence matches nothing and has to
+    // be found and deleted by hand.
+    const { provider } = fake(
+      '{"terms":[{"s":"Elder","t":"這個詞指的是長老。"},{"s":"Ashfall Keep","t":"燼落堡"}]}',
+    );
+    const decided = await decideTranslations(
+      provider,
+      fields,
+      [term({ source: 'Elder' }), term({ source: 'Ashfall Keep' })],
+      options,
+    );
+
+    expect(decided.map((t) => t.source)).toEqual(['Ashfall Keep']);
+  });
+
+  it('does not take the word handed back for a name, unless it was already in Han', async () => {
+    // Pinned as `church => church`, an echo would force English into every
+    // section that mentions one. 白河 for 白河 is simply right.
+    const { provider } = fake('{"terms":[{"s":"church","t":"Church"},{"s":"白河","t":"白河"}]}');
+    const decided = await decideTranslations(
+      provider,
+      fields,
+      [term({ source: 'church' }), term({ source: '白河' })],
+      options,
+    );
+
+    expect(decided.map((t) => [t.source, t.target])).toEqual([['白河', '白河']]);
+  });
+
   it('splits a large glossary across requests', async () => {
     const pending = Array.from({ length: 45 }, (_, i) => term({ source: `Term${i}` }));
     const { provider, calls } = fake('{"terms":[]}');
@@ -684,137 +907,74 @@ describe('decideTranslations', () => {
     await decideTranslations(provider, fields, pending, options);
     expect(calls).toHaveLength(2);
   });
-});
 
-describe('translateLoreKeys', () => {
-  const answer = (pairs: [number, string][]) =>
-    JSON.stringify({ keys: pairs.map(([i, t]) => ({ i, t })) });
-
-  const named = (terms: GlossaryTerm[]) =>
-    Object.fromEntries(terms.map((term) => [term.source, term.target]));
-
-  it('asks by number and answers by number', async () => {
-    const { provider, calls } = fake(answer([[1, '蘋果'], [2, '樹']]));
-    const found = await translateLoreKeys(provider, ['apple', 'tree'], options);
-
-    expect(user(calls[0])).toContain('1. apple');
-    expect(user(calls[0])).toContain('2. tree');
-    expect(named(found)).toEqual({ apple: '蘋果', tree: '樹' });
-  });
-
-  it('hands them back as glossary terms, to settle before anything is translated', async () => {
-    // The shape is the point: named first and merged, one decision reaches both
-    // the prose — through the pinned glossary — and the entry's keys. A key
-    // translated on its own afterwards agrees with the prose only by luck.
-    const { provider } = fake(answer([[1, '咖啡廳']]));
-    const [term] = await translateLoreKeys(provider, ['coffee shop'], options);
-
-    expect(term).toEqual({
-      source: 'coffee shop',
-      target: '咖啡廳',
-      aliases: [],
-      kind: 'other',
-      origin: 'ai',
-      locked: false,
-      keepOriginal: false,
-    });
-  });
-
-  it('gives a dropped key nothing rather than giving it the next key’s answer', async () => {
-    // The reason for numbering. Matched up by position, an answer that skips
-    // one key hands every later key the wrong word, and a card full of
-    // confidently wrong lorebook triggers looks exactly like a working one.
-    const { provider } = fake(answer([[1, '蜂巢'], [3, '寄生體']]));
-    const found = await translateLoreKeys(provider, ['hive', 'nest', 'parasite'], options);
-
-    expect(named(found)).toEqual({ hive: '蜂巢', parasite: '寄生體' });
-  });
-
-  it('takes a whole card of keys in one request', async () => {
-    const keys = Array.from({ length: 55 }, (_, i) => `key${i}`);
-    const { provider, calls } = fake('{"keys":[]}');
-
-    await translateLoreKeys(provider, keys, options);
-    // Two per entry across twenty entries was forty round trips, and they ran
-    // after the report already said the translation had finished.
-    expect(calls).toHaveLength(1);
-  });
-
-  it('splits a lorebook too big for one request, and does not let the halves drift', async () => {
-    const keys = Array.from({ length: 130 }, (_, i) => `key${i}`);
-    const { provider, calls } = fake(answer([[1, '譯一']]), '{"keys":[]}');
-
-    await translateLoreKeys(provider, keys, options);
-
-    expect(calls).toHaveLength(3);
-    // Numbering restarts per request, or the second batch answers about the first.
-    expect(user(calls[1])).toContain('1. key60');
-    // And what the first batch settled is carried into the second, the same way
-    // `decideTranslations` stops a long glossary drifting between requests.
-    expect(system(calls[1])).toContain('key0 => 譯一');
-  });
-
-  it('carries what the glossary already decided, so a key cannot contradict the prose', async () => {
-    const { provider, calls } = fake('{"keys":[]}');
-    await translateLoreKeys(provider, ['cafe'], {
-      ...options,
-      glossary: [
-        term({ source: 'coffee shop', target: '咖啡廳' }),
-        term({ source: 'Kaelen', keepOriginal: true }),
-        term({ source: 'Emberwright' }),
-      ],
-    });
-
-    const prompt = system(calls[0]);
-    expect(prompt).toContain('coffee shop => 咖啡廳');
-    // Nothing undecided, and nothing kept in the source language: neither says
-    // what this pass should write.
-    expect(prompt).not.toContain('Kaelen');
-    expect(prompt).not.toContain('Emberwright');
-  });
-
-  it('asks once about spellings that fold together', async () => {
-    const { provider, calls } = fake(answer([[1, '蜂巢']]));
-    const found = await translateLoreKeys(provider, ['hive', 'Hive', ' HIVE '], options);
-
-    const listed = user(calls[0]).split('\n').filter((line) => /^\d+\. /.test(line));
-    expect(listed).toHaveLength(1);
-    // One answer serves all three: the keys are looked up folded when applied.
-    expect(named(found)).toEqual({ hive: '蜂巢' });
-  });
-
-  it('ignores an answer to a number nobody asked about', async () => {
-    const { provider } = fake(answer([[9, '憑空'], [1, '蜂巢']]));
-    expect(named(await translateLoreKeys(provider, ['hive'], options))).toEqual({ hive: '蜂巢' });
-  });
-
-  it('drops an answer that is an explanation rather than a key', async () => {
-    const { provider } = fake(
-      answer([
-        [1, '這個關鍵字在這張卡的語境裡指的是蟲族聚居的巢穴，而不是蜜蜂的窩。'],
-        [2, '巢穴\n（附註）'],
-      ]),
+  it('asks again without the quotations when they get the list blocked', async () => {
+    // One line of prose a filter objects to would otherwise cost every other
+    // name in the request, and the words on their own are rarely the trouble.
+    const calls: Call[] = [];
+    const provider: Provider = {
+      id: 'openai',
+      listModels: async () => [],
+      chat: async (messages, sent = {}) => {
+        calls.push({ messages, options: sent });
+        if (calls.length === 1) throw new ProviderError('擋下', { filtered: true });
+        return '{"terms":[{"s":"Ashfall Keep","t":"燼落堡"}]}';
+      },
+    };
+    const quoted = { ...fields, description: 'Something unspeakable at Ashfall Keep.' };
+    const decided = await decideTranslations(
+      provider,
+      quoted,
+      [term({ source: 'Ashfall Keep' })],
+      options,
     );
-    expect(await translateLoreKeys(provider, ['hive', 'nest'], options)).toEqual([]);
+
+    expect(user(calls[0])).toContain('unspeakable');
+    expect(user(calls[1])).toContain('1. Ashfall Keep');
+    expect(user(calls[1])).not.toContain('unspeakable');
+    expect(decided.map((t) => t.target)).toEqual(['燼落堡']);
   });
 
-  it('drops an answer that is the key handed back', async () => {
-    // The original is already on the entry, so an echo only adds a repeat.
-    const { provider } = fake(answer([[1, 'hive'], [2, 'NEST']]));
-    expect(await translateLoreKeys(provider, ['hive', 'nest'], options)).toEqual([]);
+  it('goes on past a list that is blocked either way, then says so', async () => {
+    const pending = Array.from({ length: 45 }, (_, i) => term({ source: `Term${i}` }));
+    const provider: Provider = {
+      id: 'openai',
+      listModels: async () => [],
+      chat: async (messages, sent = {}) => {
+        if (user({ messages, options: sent }).includes('Term0（')) throw new ProviderError('擋下', { filtered: true });
+        return '{"terms":[{"s":"Term44","t":"第四十四"}]}';
+      },
+    };
+    const heard: string[] = [];
+    const run = decideTranslations(provider, fields, pending, {
+      ...options,
+      onFound: (terms) => heard.push(...terms.map((t) => t.source)),
+    });
+
+    await expect(run).rejects.toThrow('擋下');
+    expect(heard).toEqual(['Term44']);
   });
 
-  it('sends nothing when there is nothing to ask about', async () => {
-    const { provider, calls } = fake('{"keys":[]}');
-    expect(await translateLoreKeys(provider, ['  ', ''], options)).toEqual([]);
-    expect(calls).toHaveLength(0);
+  it('tells each request what the one before it settled, and the caller as well', async () => {
+    const pending = Array.from({ length: 45 }, (_, i) => term({ source: `Term${i}` }));
+    const { provider, calls } = fake('{"terms":[{"s":"Term0","t":"第零"}]}');
+    const heard: string[][] = [];
+
+    await decideTranslations(provider, fields, pending, {
+      ...options,
+      onFound: (terms) => heard.push(terms.map((t) => t.source)),
+    });
+
+    expect(system(calls[0])).not.toContain('Term0 => 第零');
+    expect(system(calls[1])).toContain('Term0 => 第零');
+    expect(heard).toEqual([['Term0'], []]);
   });
 });
 
 describe('reviewTranslations', () => {
   const fields = card({
-    name: 'Keziah',
-    description: 'The hive answers to Keziah, and her parasites wear the shapes of men.',
+    name: 'Kassia',
+    description: 'The hive answers to Kassia, and the parasites ride inside machines.',
   });
 
   it('has nothing to review until something has been decided', async () => {
@@ -828,6 +988,18 @@ describe('reviewTranslations', () => {
 
     expect(found).toEqual([]);
     expect(calls).toHaveLength(0);
+  });
+
+  it('does not suggest the name it already has, spelled in simplified', async () => {
+    const { provider } = fake('{"issues":[{"s":"hive","t":"虫巢","why":"x"},{"s":"nest","t":"旧巢","why":"y"}]}');
+    const found = await reviewTranslations(
+      provider,
+      fields,
+      [term({ source: 'hive', target: '蟲巢' }), term({ source: 'nest', target: '窩' })],
+      options,
+    );
+
+    expect(found.map((review) => [review.source, review.suggestion])).toEqual([['nest', '舊巢']]);
   });
 
   it('leaves locked terms out, which is how a finding is refused for good', async () => {
@@ -847,7 +1019,7 @@ describe('reviewTranslations', () => {
     await reviewTranslations(
       provider,
       fields,
-      [term({ source: 'hive', target: '蜂巢' }), term({ source: 'Keziah', keepOriginal: true })],
+      [term({ source: 'hive', target: '蜂巢' }), term({ source: 'Kassia', keepOriginal: true })],
       options,
     );
 
@@ -857,8 +1029,8 @@ describe('reviewTranslations', () => {
     // Judging 蜂巢 against 蟲巢 takes knowing what the card is about; the term
     // and its own translation say nothing either way.
     expect(listing).toContain('出現於：');
-    expect(system(calls[0])).toContain('角色：Keziah');
-    expect(system(calls[0])).toContain('parasites wear the shapes of men');
+    expect(system(calls[0])).toContain('角色：Kassia');
+    expect(system(calls[0])).toContain('parasites ride inside machines');
   });
 
   it('reports a name that should not have been kept in the source language', async () => {
@@ -866,19 +1038,19 @@ describe('reviewTranslations', () => {
     // this is the case a rule cannot see: the term is decided, spelled right,
     // and used consistently.
     const { provider } = fake(
-      '{"issues":[{"s":"Keziah","t":"凱齊亞","why":"RP 中夾著外文名會出戲。"}]}',
+      '{"issues":[{"s":"Kassia","t":"凱西亞","why":"RP 中夾著外文名會出戲。"}]}',
     );
     const [found] = await reviewTranslations(
       provider,
       fields,
-      [term({ source: 'Keziah', keepOriginal: true })],
+      [term({ source: 'Kassia', keepOriginal: true })],
       options,
     );
 
     expect(found).toEqual({
-      source: 'Keziah',
+      source: 'Kassia',
       current: '',
-      suggestion: '凱齊亞',
+      suggestion: '凱西亞',
       reason: 'RP 中夾著外文名會出戲。',
     });
   });
@@ -923,6 +1095,105 @@ describe('reviewTranslations', () => {
     // Four requests against the thirty-something a card this size costs to
     // translate, which is what lets an expensive model do the judging.
     expect(calls).toHaveLength(4);
+  });
+});
+
+/**
+ * What holds for every pass that asks a model about names, however different the
+ * questions are. Each of these was once learned by one of them and not the rest.
+ */
+describe('all three passes', () => {
+  const fields = card({
+    name: 'Iris',
+    description: `Ashfall Keep. ${'a'.repeat(3900)}`,
+    scenario: `The church. ${'b'.repeat(3900)}`,
+  });
+  const many = (partial: Partial<GlossaryTerm> = {}) =>
+    Array.from({ length: 45 }, (_, i) => term({ source: `Term${i}`, ...partial }));
+
+  /** Answers the first request, and has the filter block every one after it. */
+  function blockedAfterFirst(reply: string) {
+    const calls: Call[] = [];
+    const provider: Provider = {
+      id: 'openai',
+      listModels: async () => [],
+      chat: async (messages, sent = {}) => {
+        calls.push({ messages, options: sent });
+        if (calls.length > 1) throw new ProviderError('擋下', { filtered: true });
+        return reply;
+      },
+    };
+    return { provider, calls };
+  }
+
+  type Heard = { onFound: (found: { source: string }[]) => void };
+  const passes = {
+    extract: (provider: Provider, heard: Heard) =>
+      extractTerms(provider, fields, { ...options, ...heard }),
+    decide: (provider: Provider, heard: Heard) =>
+      decideTranslations(provider, fields, many(), { ...options, ...heard }),
+    review: (provider: Provider, heard: Heard) =>
+      reviewTranslations(provider, fields, many({ target: '舊名' }), { ...options, ...heard }),
+  };
+
+  it.each(['extract', 'decide', 'review'] as const)(
+    'hands over what %s found before being blocked, then says it was',
+    async (pass) => {
+      const answer = '[{"s":"Term0","t":"新名","why":"x"}]';
+      const { provider } = blockedAfterFirst(`{"terms":${answer},"issues":${answer}}`);
+      const heard: string[] = [];
+      const run = passes[pass](provider, {
+        onFound: (found) => heard.push(...found.map(({ source }) => source)),
+      });
+
+      await expect(run).rejects.toThrow('分成 2 次問，有 1 次被擋下，其他的都處理好了。擋下');
+      expect(heard).toEqual(['Term0']);
+    },
+  );
+
+  it.each(['decide', 'review'] as const)(
+    'has %s ask again without the quotations when they get it blocked',
+    async (pass) => {
+      const calls: Call[] = [];
+      const provider: Provider = {
+        id: 'openai',
+        listModels: async () => [],
+        chat: async (messages, sent = {}) => {
+          calls.push({ messages, options: sent });
+          if (user(calls.at(-1)!).includes('Ashfall Keep. a')) {
+            throw new ProviderError('擋下', { filtered: true });
+          }
+          return '{"terms":[],"issues":[]}';
+        },
+      };
+      const terms = [term({ source: 'Ashfall Keep', target: pass === 'review' ? '灰燼堡' : '' })];
+      const ask = pass === 'review' ? reviewTranslations : decideTranslations;
+      await ask(provider, fields, terms, options);
+
+      expect(calls).toHaveLength(2);
+      expect(user(calls[1])).toContain('1. Ashfall Keep');
+      // Without what it says now there would be nothing to review.
+      if (pass === 'review') expect(user(calls[1])).toContain('灰燼堡');
+    },
+  );
+
+  it.each([
+    ['the instruction to keep the original', '保留原文'],
+    ['the word itself', 'church'],
+    ['an explanation', '應該翻成教會。因為它是組織'],
+    ['a macro', '{{char}}'],
+  ])('never offers %s as a better name', async (_, answer) => {
+    const { provider } = fake(JSON.stringify({ issues: [{ s: 'church', t: answer, why: 'x' }] }));
+    const terms = [term({ source: 'church', target: '教堂' })];
+    expect(await reviewTranslations(provider, fields, terms, options)).toEqual([]);
+  });
+
+  it('takes in no macro, tag or number for a name', async () => {
+    const { provider } = fake(
+      '{"terms":[{"s":"{{user}}"},{"s":"<START>"},{"s":"12"},{"s":"Ashfall Keep"}]}',
+    );
+    const found = await extractTerms(provider, card({ description: 'x' }), options);
+    expect(found.map((t) => t.source)).toEqual(['Ashfall Keep']);
   });
 });
 
@@ -989,256 +1260,6 @@ describe('createRateGate', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     await waiting;
     expect(done).toBe(true);
-  });
-});
-
-describe('translateCard', () => {
-  /** Replies by looking at what was sent, since pooled sections finish out of order. */
-  function byContent(reply: (content: string) => string) {
-    const seen: string[] = [];
-    const provider: Provider = {
-      id: 'openai',
-      async chat(messages) {
-        const content = messages.find((m) => m.role === 'user')?.content ?? '';
-        seen.push(content);
-        return reply(content);
-      },
-      async listModels() {
-        return [];
-      },
-    };
-    return { provider, seen };
-  }
-
-  const blocked = () => {
-    throw new ProviderError('內容被過濾器攔截。', { filtered: true, retryable: false });
-  };
-  const brokenKey = () => {
-    throw new ProviderError('金鑰無效。', { status: 400, retryable: false });
-  };
-
-  const fields = card({
-    description: 'DESC',
-    first_mes: 'FIRST',
-    mes_example: 'EXAMPLE',
-    alternate_greetings: ['GREET0', 'GREET1'],
-    character_book: {
-      name: '',
-      extensions: {},
-      entries: [
-        { ...createEmptyLorebookEntry(0), keys: ['k'], content: 'LORE0' },
-        { ...createEmptyLorebookEntry(1), keys: ['k'], content: 'LORE1' },
-      ],
-    },
-  });
-
-  // 3 plain fields + 2 greetings + 2 lore entries.
-  const SECTION_COUNT = 7;
-
-  it('translates every section and labels each result', async () => {
-    const { provider } = byContent((content) => `譯:${content.match(/"""\n(.*)\n"""/s)?.[1]}`);
-    const results = await translateCard(provider, fields, options);
-
-    expect(results).toHaveLength(SECTION_COUNT);
-    expect(results.map((r) => r.path)).toEqual([
-      'description',
-      'first_mes',
-      'mes_example',
-      'greeting:0',
-      'greeting:1',
-      'lore:0',
-      'lore:1',
-    ]);
-    expect(results.find((r) => r.path === 'greeting:1')?.text).toBe('譯:GREET1');
-    expect(results.every((r) => r.error === undefined)).toBe(true);
-  });
-
-  it('keeps the other sections when one is blocked', async () => {
-    // The whole point: a card that trips a filter on one entry must not lose
-    // the six translations that worked.
-    const { provider } = byContent((content) => {
-      if (content.includes('LORE0')) blocked();
-      return '譯文';
-    });
-
-    const results = await translateCard(provider, fields, options);
-    const failed = results.filter((r) => r.error !== undefined);
-
-    expect(failed.map((r) => r.path)).toEqual(['lore:0']);
-    expect(failed[0].filtered).toBe(true);
-    expect(results.filter((r) => r.text !== undefined)).toHaveLength(SECTION_COUNT - 1);
-  });
-
-  it('never stops for filtered sections, however many there are', async () => {
-    // A card whose every section trips the filter still gets every section
-    // attempted — being blocked says nothing about the next one.
-    let attempts = 0;
-    const provider: Provider = {
-      id: 'openai',
-      async chat() {
-        attempts++;
-        return blocked();
-      },
-      async listModels() {
-        return [];
-      },
-    };
-
-    const results = await translateCard(provider, fields, { ...options, concurrency: 1 });
-
-    expect(attempts).toBe(SECTION_COUNT);
-    expect(results.every((r) => r.filtered)).toBe(true);
-    expect(results.some((r) => r.skipped)).toBe(false);
-  });
-
-  it('does not stop for rate limits, however many sections are throttled', async () => {
-    // The case that motivated this: a free Gemini tier is measured in requests
-    // per minute, so a long card gets throttled halfway through. Treating that
-    // as a broken endpoint discarded every section that had not run yet.
-    let attempts = 0;
-    const provider: Provider = {
-      id: 'openai',
-      async chat() {
-        attempts++;
-        // retryAfterMs 0 keeps the test quick; the classification is the point.
-        throw new ProviderError('已達速率上限。', {
-          status: 429,
-          retryable: true,
-          retryAfterMs: 0,
-        });
-      },
-      async listModels() {
-        return [];
-      },
-    };
-
-    const results = await translateCard(provider, fields, { ...options, concurrency: 1 });
-
-    expect(results.some((r) => r.skipped)).toBe(false);
-    expect(results.every((r) => r.transient)).toBe(true);
-    // Five attempts per section rather than three: being throttled earns more
-    // patience than a hiccup does.
-    expect(attempts).toBe(SECTION_COUNT * 5);
-  });
-
-  it('still stops for a connection that never reached a server', async () => {
-    // Retryable, but with no status — nothing answered, so nothing will.
-    let attempts = 0;
-    const provider: Provider = {
-      id: 'openai',
-      async chat() {
-        attempts++;
-        throw new ProviderError('連線失敗。', { retryable: true });
-      },
-      async listModels() {
-        return [];
-      },
-    };
-
-    vi.useFakeTimers();
-    const running = translateCard(provider, fields, { ...options, concurrency: 1 });
-    await vi.advanceTimersByTimeAsync(30_000);
-    const results = await running;
-
-    expect(results.filter((r) => r.skipped).length).toBeGreaterThan(0);
-    expect(results.some((r) => r.transient)).toBe(false);
-    // Two sections, three attempts each, then the run gives up.
-    expect(attempts).toBe(6);
-  });
-
-  it('stops after two failures that are not about the content', async () => {
-    // A bad key fails every section identically; spending twenty requests to
-    // discover that is pure waste.
-    const { provider, seen } = byContent(brokenKey);
-    const results = await translateCard(provider, fields, { ...options, concurrency: 1 });
-
-    expect(seen).toHaveLength(2);
-    expect(results.filter((r) => r.skipped)).toHaveLength(SECTION_COUNT - 2);
-    expect(results[2].error).toContain('沒有嘗試');
-  });
-
-  it('never stops for sections the model had no room to answer, and does not call them blocked', async () => {
-    // Gemini answers an over-long section with MAX_TOKENS and an empty reply.
-    // It behaves like a blocked section — this text only, no retry — but saying
-    // the content was filtered sends the reader after the wrong fix.
-    const provider: Provider = {
-      id: 'gemini',
-      async chat() {
-        throw new ProviderError('回應長度超過模型上限，請把內容拆成幾段再翻譯。', {
-          tooLong: true,
-        });
-      },
-      async listModels() {
-        return [];
-      },
-    };
-
-    const results = await translateCard(provider, fields, { ...options, concurrency: 1 });
-
-    expect(results.some((r) => r.skipped)).toBe(false);
-    expect(results.every((r) => r.tooLong)).toBe(true);
-    expect(results.some((r) => r.filtered)).toBe(false);
-  });
-
-  it('tolerates a single non-filtered failure', async () => {
-    const { provider } = byContent((content) => {
-      if (content.includes('FIRST')) brokenKey();
-      return '譯文';
-    });
-
-    const results = await translateCard(provider, fields, { ...options, concurrency: 1 });
-    expect(results.filter((r) => r.skipped)).toHaveLength(0);
-    expect(results.filter((r) => r.text !== undefined)).toHaveLength(SECTION_COUNT - 1);
-  });
-
-  it('retries only the paths it is given', async () => {
-    const { provider, seen } = byContent(() => '譯文');
-    const results = await translateCard(provider, fields, {
-      ...options,
-      only: ['lore:0', 'greeting:1'],
-    });
-
-    expect(seen).toHaveLength(2);
-    expect(results.map((r) => r.path)).toEqual(['greeting:1', 'lore:0']);
-  });
-
-  it('reports progress as sections finish', async () => {
-    const { provider } = byContent(() => '譯文');
-    const steps: number[] = [];
-    await translateCard(provider, fields, {
-      ...options,
-      concurrency: 1,
-      onProgress: (done) => steps.push(done),
-    });
-    expect(steps).toEqual([1, 2, 3, 4, 5, 6, 7]);
-  });
-
-  it('does nothing for a card with no translatable text', async () => {
-    const { provider, seen } = byContent(() => '譯文');
-    expect(await translateCard(provider, card(), options)).toEqual([]);
-    expect(seen).toHaveLength(0);
-  });
-
-  it('pins the glossary into each section it applies to', async () => {
-    const systems: string[] = [];
-    const provider: Provider = {
-      id: 'openai',
-      async chat(messages) {
-        systems.push(messages.find((m) => m.role === 'system')?.content ?? '');
-        return '譯文';
-      },
-      async listModels() {
-        return [];
-      },
-    };
-
-    await translateCard(provider, card({ description: 'The Elder rules.', first_mes: 'Hello.' }), {
-      ...options,
-      glossary: [term({ source: 'Elder', target: '長老' })],
-    });
-
-    expect(systems[0]).toContain('Elder => 長老');
-    expect(systems[1]).not.toContain('術語表');
   });
 });
 

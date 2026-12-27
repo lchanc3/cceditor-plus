@@ -1,17 +1,20 @@
-import { ChevronDown, Download, KeyRound, Lock, Plus, Trash2, Unlock, Upload } from 'lucide-react';
+import { ChevronDown, Lock, Trash2, Unlock } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { TermReview } from '../ai';
 import type { GlossaryTerm, ScriptSlip, TermKind, TermUsage, TranslationMeta } from '../glossary';
+import { isDecided } from '../glossary';
 import {
+  CAST_KEY,
   DECIDE_KEY,
   EXTRACT_KEY,
   REVIEW_KEY,
   TaskProgress,
   TaskStatus,
-} from '../hooks/useTranslate';
+} from '../hooks/useGlossaryTasks';
 import { cn } from '../lib/utils';
-import { Banner, EmptyHint, TranslateButton } from './ui';
+import { CastField } from './CastField';
+import { Banner, EmptyHint, TaskButton } from './ui';
 
 const KIND_LABELS: Record<TermKind, string> = {
   person: '人物',
@@ -40,6 +43,7 @@ export function GlossaryEditor({
   unapplied,
   reviews,
   reviewNotice,
+  hasLorebook,
   status,
   errors,
   progress,
@@ -55,6 +59,9 @@ export function GlossaryEditor({
   onRemove,
   onClear,
   onStyleNotes,
+  onCast,
+  onDescribeCast,
+  castNotice,
   onImport,
   onExport,
   onApplyKeys,
@@ -67,11 +74,13 @@ export function GlossaryEditor({
   /** Decided translations that contain a simplified character. */
   scriptSlips: ScriptSlip[];
   /** Terms a finished translation did not honour, by term source. */
-  unapplied: Set<string>;
+  unapplied: ReadonlySet<string>;
   /** Open findings from the review pass, by term source. */
   reviews: Map<string, TermReview>;
   /** What the last review run concluded, including that it found nothing. */
   reviewNotice: string;
+  /** Without one there are no keys to bring in, or to give a translation. */
+  hasLorebook: boolean;
   status: Record<string, TaskStatus>;
   errors: Record<string, string>;
   progress: Record<string, TaskProgress>;
@@ -87,6 +96,10 @@ export function GlossaryEditor({
   onRemove: (index: number) => void;
   onClear: () => void;
   onStyleNotes: (notes: string) => void;
+  onCast: (cast: string) => void;
+  onDescribeCast: () => void;
+  /** Said when the card was read and there was nobody to tell apart. */
+  castNotice: string;
   onImport: (file: File) => void;
   onExport: () => void;
   /** Push the agreed translations into the lorebook keys, without retranslating. */
@@ -102,7 +115,7 @@ export function GlossaryEditor({
   const terms = meta.glossary;
 
   const undecided = useMemo(
-    () => terms.filter((term) => !term.keepOriginal && term.target.trim() === '').length,
+    () => terms.filter((term) => !isDecided(term)).length,
     [terms],
   );
   const decided = terms.length - undecided;
@@ -114,7 +127,7 @@ export function GlossaryEditor({
    */
   const reviewable = useMemo(
     () =>
-      terms.filter((term) => !term.locked && (term.keepOriginal || term.target.trim() !== ''))
+      terms.filter((term) => !term.locked && isDecided(term))
         .length,
     [terms],
   );
@@ -125,7 +138,7 @@ export function GlossaryEditor({
     return usage
       .map((entry, index) => ({ ...entry, index }))
       .filter(({ term }) => {
-        if (pendingOnly && (term.keepOriginal || term.target.trim() !== '')) return false;
+        if (pendingOnly && isDecided(term)) return false;
         if (needle === '') return true;
         return (
           term.source.toLowerCase().includes(needle) ||
@@ -143,7 +156,7 @@ export function GlossaryEditor({
    */
   const attentionOf = useCallback(
     (term: GlossaryTerm): 0 | 1 | 2 => {
-      if (!term.keepOriginal && term.target.trim() === '') return 0;
+      if (!isDecided(term)) return 0;
       if (reviews.has(term.source) || slipped.has(term.source) || unapplied.has(term.source)) {
         return 1;
       }
@@ -200,64 +213,71 @@ export function GlossaryEditor({
 
   return (
     <div className="space-y-5">
-      <header className="space-y-3">
+      <header className="space-y-4">
         <div>
-          <h3 className="text-sm font-bold tracking-wide text-gold">詞彙 / 世界觀</h3>
-          <p className="mt-1 text-xs leading-relaxed text-dim">
-            這裡決定的譯名會套用到每一次翻譯，也會成為世界書的觸發關鍵字。
-            詞彙表跟著角色卡一起儲存，下次開啟同一張卡時會自動還原。
+          <h2 className="text-xl font-medium lg:text-[1.375rem]">詞彙</h2>
+          <p className="mt-1 text-sm text-dim">
+            這裡的譯名每次翻譯都會用到，讓整張卡用同一個名字。它跟著卡片一起存，下次開同一張卡還在。
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={onSeed} className="btn-quiet">
-            <Plus className="size-3.5" />
-            從世界書帶入
-          </button>
-          <TranslateButton
+          {hasLorebook && (
+            <button onClick={onSeed} className="btn-ghost">
+              從世界書帶入
+            </button>
+          )}
+          <TaskButton
             status={status[EXTRACT_KEY]}
-            onTranslate={onExtract}
+            onStart={onExtract}
             onCancel={() => onCancel(EXTRACT_KEY)}
             label="AI 掃描專有名詞"
+            className="btn-ghost"
           />
-          <TranslateButton
+          <TaskButton
             status={status[DECIDE_KEY]}
-            onTranslate={onDecide}
+            onStart={onDecide}
             onCancel={() => onCancel(DECIDE_KEY)}
             label="AI 決定譯名"
             disabled={undecided === 0}
+            className="btn-ghost"
           />
-          <TranslateButton
+          <TaskButton
             status={status[REVIEW_KEY]}
-            onTranslate={onReview}
+            onStart={onReview}
             onCancel={() => onCancel(REVIEW_KEY)}
             label="AI 檢查譯名"
             disabled={reviewable === 0}
+            className="btn-ghost"
           />
           <Progress
             progress={progress[EXTRACT_KEY] ?? progress[DECIDE_KEY] ?? progress[REVIEW_KEY]}
           />
         </div>
 
-        <p className="text-xs leading-relaxed text-dim">
-          {reviewNotice ||
-            '「檢查譯名」會把已決定的譯名連同它在卡片裡的上下文送給 AI，請它挑出指錯東西或會被讀錯的譯名——簡體字與重複那類規則抓得到的，上面的提示已經在管。建議一條條給，採不採用都可以；鎖起來的詞不會被檢查。'}
-        </p>
+        {(reviewNotice || reviewable > 0) && (
+          <p className="text-xs text-dim">
+            {reviewNotice ||
+              '「AI 檢查譯名」會挑出指錯東西或容易讀錯的譯名，要不要改由你決定。鎖住的詞不會檢查。'}
+          </p>
+        )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button onClick={onApplyKeys} disabled={decided === 0} className="btn-quiet">
-            <KeyRound className="size-3.5" />
-            套用譯詞到世界書關鍵字
-          </button>
-          {keysNotice && <span className="text-xs text-dim">{keysNotice}</span>}
-        </div>
-        <p className="text-xs leading-relaxed text-dim">
-          世界書的關鍵字是拿去比對讀者輸入的文字，所以譯後的條目需要譯詞當關鍵字才會被觸發。
-          原本的關鍵字一律保留，只是額外附加。整卡翻譯時會自動做這件事；這顆按鈕是給已經翻好的卡補做用的。
-        </p>
+        {hasLorebook && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <button onClick={onApplyKeys} disabled={decided === 0} className="btn-ghost">
+                套用譯詞到世界書關鍵字
+              </button>
+              {keysNotice && <span className="text-sm">{keysNotice}</span>}
+            </div>
+            <p className="text-xs text-dim">
+              世界書要靠關鍵字觸發，所以翻成中文後也需要中文關鍵字。翻譯時會自動加上，原本的都會留著；這顆按鈕是給已經翻好的卡補用的。
+            </p>
+          </div>
+        )}
       </header>
 
-      {[EXTRACT_KEY, DECIDE_KEY, REVIEW_KEY].map(
+      {[EXTRACT_KEY, DECIDE_KEY, REVIEW_KEY, CAST_KEY].map(
         (key) => errors[key] && <Banner key={key} tone="error">{errors[key]}</Banner>,
       )}
 
@@ -267,7 +287,7 @@ export function GlossaryEditor({
             <p>以下譯名對應到多個原文，世界書關鍵字會變得無法區分：</p>
             {conflicts.map((conflict) => (
               <p key={conflict.target}>
-                <span className="text-gold">{conflict.target}</span> ← {conflict.sources.join('、')}
+                <strong>{conflict.target}</strong> ← {conflict.sources.join('、')}
               </p>
             ))}
           </div>
@@ -278,14 +298,12 @@ export function GlossaryEditor({
         <Banner tone="warn">
           <div className="space-y-1">
             <p>
-              以下譯名裡有簡體字。譯名會被釘進每一次翻譯，也會成為世界書關鍵字，所以錯字會跟著擴散出去：
+              以下譯名裡有簡體字。譯名會被釘進每一次翻譯，也會成為世界書關鍵字，所以錯字會跟著擴散出去。刻意用的古字可以不用理會：
             </p>
             {scriptSlips.map((slip) => (
               <p key={slip.source}>
-                <span className="text-dim">{slip.source} → </span>
-                <span className="text-gold">{slip.target}</span>
-                <span className="text-dim">
-                  {' '}
+                {slip.source} → <strong>{slip.target}</strong>
+                <span>
                   （{slip.found.map((bad) => `${bad.had} 應為 ${bad.wanted}`).join('、')}）
                 </span>
               </p>
@@ -293,6 +311,20 @@ export function GlossaryEditor({
           </div>
         </Banner>
       )}
+
+      <CastField
+        value={meta.cast}
+        onChange={onCast}
+        hint={castNotice || '性別、年齡、誰大誰小、怎麼互相稱呼。每次翻譯都會一起送給 AI；名字照原文寫。'}
+        action={
+          <TaskButton
+            status={status[CAST_KEY]}
+            onStart={onDescribeCast}
+            onCancel={() => onCancel(CAST_KEY)}
+            label="AI 整理"
+          />
+        }
+      />
 
       <div>
         <label className="label" htmlFor="style-notes">
@@ -307,13 +339,13 @@ export function GlossaryEditor({
           className="field resize-y text-sm leading-relaxed"
         />
         <p className="mt-1 text-xs text-dim">
-          詞彙表管專有名詞，這裡管語氣與人稱——兩者一起送給 AI，減少每次翻譯的落差。
+          語氣和人稱的要求寫在這裡，每次翻譯都會一起送給 AI。
         </p>
       </div>
 
       {terms.length === 0 ? (
         <EmptyHint>
-          還沒有任何詞彙。先按「從世界書帶入」把作者標好的關鍵字收進來，再用 AI 補其餘的專有名詞。
+          還沒有任何詞彙。按「AI 掃描專有名詞」讓 AI 把卡片裡的人名、地名找出來，或在下面自己加。
         </EmptyHint>
       ) : (
         <>
@@ -324,14 +356,14 @@ export function GlossaryEditor({
               placeholder="搜尋原文或譯名…"
               className="field min-w-40 flex-1 text-sm"
             />
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-dim">
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={pendingOnly}
                 onChange={(event) => setPendingOnly(event.target.checked)}
-                className="size-4 accent-[#d4af37]"
+                className="size-4.5 accent-accent"
               />
-              只看未決定（{undecided}）
+              只看還沒決定的（{undecided}）
             </label>
           </div>
 
@@ -380,8 +412,8 @@ export function GlossaryEditor({
             }
           }}
           onBlur={commitDraft}
-          placeholder="手動新增一個詞（Enter）"
-          className="field min-w-40 flex-1 text-sm"
+          placeholder="自己加一個詞"
+          className="field min-w-40 flex-1 basis-full text-sm sm:basis-0"
         />
         <input
           ref={fileInput}
@@ -396,19 +428,16 @@ export function GlossaryEditor({
           }}
         />
         <button onClick={() => fileInput.current?.click()} className="btn-quiet">
-          <Upload className="size-3.5" />
           匯入
         </button>
         <button onClick={onExport} disabled={terms.length === 0} className="btn-quiet">
-          <Download className="size-3.5" />
           匯出
         </button>
         <button
           onClick={onClear}
           disabled={terms.length === 0}
-          className="btn-quiet hover:text-red-400"
+          className="btn-quiet text-danger"
         >
-          <Trash2 className="size-3.5" />
           清空
         </button>
       </div>
@@ -424,6 +453,51 @@ function Progress({ progress }: { progress: TaskProgress | undefined }) {
     </span>
   );
 }
+
+/**
+ * Typed as one line and kept as a list.
+ *
+ * The line is only split once it is left. Split at every key, the separator just
+ * typed is already gone by the next one, and "the Elder, Elders" cannot be typed
+ * at all.
+ */
+function Aliases({
+  aliases,
+  onChange,
+}: {
+  aliases: string[];
+  onChange: (aliases: string[]) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+
+  const commit = () => {
+    if (text === null) return;
+    setText(null);
+    onChange(splitAliases(text));
+  };
+
+  return (
+    <label>
+      <span className="label">別名（用逗號分開）</span>
+      <input
+        className="field text-sm"
+        value={text ?? aliases.join(', ')}
+        onChange={(event) => setText(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing) commit();
+        }}
+        placeholder="the Elder, Elders"
+      />
+    </label>
+  );
+}
+
+const splitAliases = (text: string): string[] =>
+  text
+    .split(/[,，、]/)
+    .map((alias) => alias.trim())
+    .filter((alias) => alias !== '');
 
 function TermRow({
   term,
@@ -465,16 +539,16 @@ function TermRow({
   return (
     <li
       className={cn(
-        'rounded border p-3',
+        'rounded-lg p-3',
         attention === 0
-          ? 'border-amber-500/50 bg-amber-500/5'
+          ? 'bg-warn-soft/60'
           : attention === 1
-            ? 'border-amber-500/30 bg-field/60'
-            : 'border-line bg-field/60',
+            ? 'border border-warn bg-surface'
+            : 'bg-page',
       )}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-32 flex-1 truncate text-sm text-body" title={term.source}>
+        <span className="min-w-32 flex-1 basis-full truncate font-medium sm:basis-0" title={term.source}>
           {term.source}
         </span>
 
@@ -488,23 +562,23 @@ function TermRow({
 
         <button
           onClick={() => onPatch({ locked: !term.locked })}
-          className={cn('btn-quiet', term.locked && 'text-gold')}
+          className={cn('btn-quiet px-2', !term.locked && 'text-dim')}
           aria-pressed={term.locked}
           title={term.locked ? '已鎖定，AI 不會更動' : '鎖定後 AI 不會更動'}
         >
-          {term.locked ? <Lock className="size-3.5" /> : <Unlock className="size-3.5" />}
+          {term.locked ? <Lock className="size-4" /> : <Unlock className="size-4" />}
           <span className="sr-only">鎖定</span>
         </button>
         <button
           onClick={() => setOpen((value) => !value)}
-          className="btn-quiet"
+          className="btn-quiet px-2 text-dim"
           aria-expanded={open}
           aria-label="展開細節"
         >
-          <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} />
+          <ChevronDown className={cn('size-4 transition-transform', open && 'rotate-180')} />
         </button>
-        <button onClick={onRemove} className="btn-quiet hover:text-red-400" aria-label="刪除詞彙">
-          <Trash2 className="size-3.5" />
+        <button onClick={onRemove} className="btn-quiet px-2 text-dim" aria-label="刪除詞彙">
+          <Trash2 className="size-4" />
         </button>
       </div>
 
@@ -518,12 +592,12 @@ function TermRow({
           </span>
         )}
         {slipped && (
-          <span className="text-amber-300" title="譯名裡有簡體字">
+          <span className="font-medium text-warn" title="譯名裡有簡體字">
             簡體
           </span>
         )}
         {unapplied && (
-          <span className="text-amber-300" title="上一次翻譯的結果裡沒有出現這個譯名">
+          <span className="font-medium text-warn" title="上一次翻譯的結果裡沒有出現這個譯名">
             未套用
           </span>
         )}
@@ -536,20 +610,23 @@ function TermRow({
         already floats the questioned rows up here.
       */}
       {review && (
-        <div className="mt-2.5 rounded border border-amber-500/40 bg-amber-500/5 p-2.5 text-xs">
-          <p className="text-body">
+        <div className="mt-2.5 rounded-md bg-warn-soft p-3 text-sm text-on-warn-soft">
+          <p>
             {review.current === '' ? '這個詞現在保留原文，建議譯成 ' : '建議改成 '}
-            <span className="text-gold">{review.suggestion}</span>
+            <strong>{review.suggestion}</strong>
           </p>
-          {review.reason && <p className="mt-1 leading-relaxed text-dim">{review.reason}</p>}
+          {review.reason && <p className="mt-1">{review.reason}</p>}
           <div className="mt-2 flex flex-wrap gap-2">
-            <button onClick={() => onTakeReview(review.suggestion)} className="btn-quiet">
+            <button
+              onClick={() => onTakeReview(review.suggestion)}
+              className="btn-base bg-warn text-white"
+            >
               採用
             </button>
             {/* No `title` here: it shadows the visible label as the button's
                 accessible name, and what it would have said — that locking is
                 what silences a finding for good — the header already says. */}
-            <button onClick={onDismissReview} className="btn-quiet">
+            <button onClick={onDismissReview} className="btn-base border border-warn">
               忽略
             </button>
           </div>
@@ -560,7 +637,7 @@ function TermRow({
         <div className="mt-3 space-y-3 border-t border-line pt-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className="label text-xs">類型</label>
+              <label className="label">類型</label>
               <select
                 className="field text-sm"
                 value={term.kind}
@@ -574,29 +651,16 @@ function TermRow({
               </select>
             </div>
             <div>
-              <label className="label text-xs">別名（逗號分隔）</label>
-              <input
-                className="field text-sm"
-                value={term.aliases.join(', ')}
-                onChange={(event) =>
-                  onPatch({
-                    aliases: event.target.value
-                      .split(',')
-                      .map((alias) => alias.trim())
-                      .filter((alias) => alias !== ''),
-                  })
-                }
-                placeholder="the Elder, Elders"
-              />
+              <Aliases aliases={term.aliases} onChange={(aliases) => onPatch({ aliases })} />
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 text-sm text-dim">
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
             <input
               type="checkbox"
               checked={term.keepOriginal}
               onChange={(event) => onPatch({ keepOriginal: event.target.checked })}
-              className="size-4 accent-[#d4af37]"
+              className="size-4.5 accent-accent"
             />
             保留原文，不要翻譯
           </label>
@@ -609,15 +673,15 @@ function TermRow({
           */}
           {snippet && (
             <div>
-              <span className="label text-xs">出現於</span>
-              <p className="rounded border border-line bg-surface px-2 py-1.5 text-xs leading-relaxed text-dim">
+              <span className="label">出現於</span>
+              <p className="rounded-md bg-surface px-3 py-2 text-xs leading-relaxed text-dim">
                 {snippet}
               </p>
             </div>
           )}
 
           <div>
-            <span className="label text-xs">出現位置</span>
+            <span className="label">出現位置</span>
             {hits.length === 0 ? (
               <p className="text-xs text-dim">
                 內文中沒有出現。世界書關鍵字本身不計入，所以剛帶入的詞可能是 0 處。
@@ -628,7 +692,7 @@ function TermRow({
                   <button
                     key={hit.path}
                     onClick={() => onJump(hit.path)}
-                    className="rounded border border-line bg-surface px-2 py-1 text-xs text-gold hover:border-gold"
+                    className="btn-quiet min-h-9 border border-line bg-surface text-xs"
                     title={hit.path}
                   >
                     {hit.label}

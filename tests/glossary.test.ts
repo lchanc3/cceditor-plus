@@ -40,6 +40,7 @@ const META: TranslationMeta = createTranslationMeta({
   sourceLang: 'English',
   targetLang: '繁體中文',
   styleNotes: '第二人稱用「你」不用「您」；長老對主角固定稱「孩子」。',
+  cast: 'Kaelen：男，27 歲，Mira 的弟弟。',
   updatedAt: 1757030400,
   glossary: [
     term({
@@ -182,6 +183,11 @@ describe('stored payload', () => {
     );
     // base64 inflates by 4/3 on the way into the tEXt chunk.
     expect(Math.ceil((bytes.length * 4) / 3)).toBeLessThan(40 * 1024);
+  });
+
+  it('is worth writing for the cast alone', () => {
+    const written = withMeta(loadFixture(), createTranslationMeta({ cast: 'Mira：女。' }));
+    expect(readTranslationMeta(written.fields)?.cast).toBe('Mira：女。');
   });
 
   it('writes nothing at all when there is nothing to say', () => {

@@ -108,9 +108,9 @@ const asString = (value: unknown): string => {
 const asStringArray = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((v) => v != null).map(asString) : [];
 
-const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? { ...value } : {});
+export const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? { ...value } : {});
 
-const asNumber = (value: unknown): number | undefined => {
+export const asNumber = (value: unknown): number | undefined => {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
     return Number(value);

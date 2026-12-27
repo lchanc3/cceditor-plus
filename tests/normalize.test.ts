@@ -121,7 +121,7 @@ describe('reading files', () => {
     const result = await readCardBytes(fixtureBytes('v2v3-dual-chunk.png'));
     expect(result.origin).toBe('ccv3');
     expect(result.model.fields.name).not.toBe('STALE V2 NAME');
-    expect(result.warnings.join()).toContain('V3');
+    expect(result.warnings).toEqual([]);
   });
 
   it('falls back to the chara chunk when there is no ccv3', async () => {

@@ -5,17 +5,17 @@
  * seeding, finding where terms occur, merging two glossaries, and checking a
  * translation actually used the names it agreed to use.
  *
- * The section paths produced here (`description`, `greeting:2`, `lore:0`) are
- * the same keys `useTranslate` already uses for its per-slot status, so the
- * viewer can link a term straight to the field it appears in.
+ * The section paths produced here (`description`, `greeting:2`, `lore:0`) say
+ * where a section sits right now, which is what the viewer needs to link a term
+ * to the field it appears in. Which section it *is* lives in `state/sections`.
  */
 
-import type { CardFields } from '../card';
-import { simplifiedTable, wantsTraditional } from './checks';
+import { CardFields, LorebookEntry, depthPromptOf } from '../card';
 import type { GlossaryTerm, TermOrigin } from './storage';
+import { toTraditional, wantsTraditional } from './traditional';
 
 export interface CardSection {
-  /** Matches the translation task keys in `useTranslate`. */
+  /** Where it sits, which changes when the card is rearranged. See `state/sections`. */
   path: string;
   label: string;
   text: string;
@@ -58,6 +58,8 @@ export type TextFieldKey = (typeof PLAIN_FIELDS)[number]['key'];
 /** What a section path points at, once resolved. */
 export type SectionTarget =
   | { kind: 'field'; key: TextFieldKey }
+  /** The depth prompt, which has no field of its own. See `card/depthPrompt`. */
+  | { kind: 'depth' }
   | { kind: 'greeting'; index: number }
   | { kind: 'lore'; index: number };
 
@@ -73,6 +75,8 @@ const FIELD_PATHS = new Set<string>(PLAIN_FIELDS.map((field) => field.key));
 export function parseSectionPath(path: string): SectionTarget | null {
   if (FIELD_PATHS.has(path)) return { kind: 'field', key: path as TextFieldKey };
 
+  if (path === 'depth_prompt') return { kind: 'depth' };
+
   const match = /^(greeting|lore):(\d+)$/.exec(path);
   if (!match) return null;
 
@@ -85,6 +89,9 @@ const fold = (text: string): string => text.toLowerCase();
 /** Macros are instructions to the engine, never terms to be translated. */
 const isMacro = (text: string): boolean => /^\{\{.*\}\}$/.test(text.trim());
 
+/** `<START>` and the like, which mark a card's text up and are not part of it. */
+const isTag = (text: string): boolean => /^<[^<>]*>$/.test(text.trim());
+
 /** A key with no letters — an id, an index, stray punctuation — is not a term. */
 const hasLetters = (text: string): boolean => /\p{L}/u.test(text);
 
@@ -92,14 +99,17 @@ const hasLetters = (text: string): boolean => /\p{L}/u.test(text);
  * Whether a key actually uses regex syntax.
  *
  * The `use_regex` flag is not enough on its own: a real card had it set on all
- * twenty of its entries while every key was an ordinary word — `sacred shield`,
- * `cathedral`, `sisters`. Skipping on the flag alone threw away nineteen
+ * twenty of its entries while every key was an ordinary word — `silver compass`,
+ * `observatory`, `keepers`. Skipping on the flag alone threw away nineteen
  * entries' worth of free seeding. So the key's own shape decides.
  *
  * `.` is deliberately not a metacharacter here, since plain names contain it.
  */
 const looksLikeRegex = (key: string): boolean =>
-  /^\/.*\/[gimsuy]*$/.test(key) || /[\\^$*+?()[\]{}|]/.test(key);
+  isSlashed(key) || /[\\^$*+?()[\]{}|]/.test(key);
+
+/** `/like this/i` is a pattern on any entry; SillyTavern reads it as one without the flag. */
+const isSlashed = (key: string): boolean => /^\/.+\/[gimsuy]*$/.test(key.trim());
 
 /**
  * Scripts that write with spaces need word boundaries, or `Kael` matches inside
@@ -111,17 +121,39 @@ const needsBoundaries = (term: string): boolean =>
 
 const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function matcher(term: string): RegExp {
+function matcher(term: string, ending = ''): RegExp {
   const escaped = escapeRegex(term);
   const pattern = needsBoundaries(term)
-    ? `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`
+    ? `(?<![\\p{L}\\p{N}])${escaped}${ending}(?![\\p{L}\\p{N}])`
     : escaped;
   return new RegExp(pattern, 'giu');
 }
 
-/** Every form that should resolve to this term. */
-const formsOf = (term: GlossaryTerm): string[] =>
-  [term.source, ...term.aliases].filter((form) => form.trim() !== '');
+/**
+ * `Tamsin & Rook` is two people, and either name on its own is one of them. A
+ * comma alone does not make a list, or `Tokyo, Japan` would be two places.
+ */
+const PAIRED = /[&＆+/×、]|\sand\s/;
+const isHalfOf = (word: string, pair: string): boolean =>
+  PAIRED.test(fold(pair)) &&
+  fold(pair)
+    .split(/[&＆+/×、,，]|\sand\s/)
+    .some((name) => name.trim() === fold(word.trim()));
+
+const sourcesOf = (terms: GlossaryTerm[]): Set<string> =>
+  new Set(terms.map((term) => fold(term.source.trim())));
+
+/**
+ * Every form that should resolve to this term. A word `taken` as the source of a
+ * term of its own is that one, whoever else lists it as an alias.
+ */
+const formsOf = (term: GlossaryTerm, taken?: Set<string>): string[] =>
+  [
+    term.source,
+    ...term.aliases.filter(
+      (alias) => !taken?.has(fold(alias.trim())) && !isHalfOf(alias, term.source),
+    ),
+  ].filter((form) => form.trim() !== '');
 
 // ---------------------------------------------------------------------------
 // Sections
@@ -140,6 +172,9 @@ export function cardSections(fields: CardFields): CardSection[] {
     const text = fields[key] ?? '';
     if (text.trim() !== '') sections.push({ path: key, label, text });
   }
+
+  const { prompt } = depthPromptOf(fields);
+  if (prompt.trim() !== '') sections.push({ path: 'depth_prompt', label: '深度指令', text: prompt });
 
   fields.alternate_greetings.forEach((text, index) => {
     if (text.trim() !== '') {
@@ -166,56 +201,31 @@ export function cardSections(fields: CardFields): CardSection[] {
  *
  * `name` and `directives` are separate from the prose for good reasons.
  * `name` is where `{{char}}` expands from, so translating it changes every
- * macro on the card; `system_prompt` and `post_history_instructions` are
- * instructions written for the model rather than text for the reader, and
- * translating an instruction is a good way to stop it working.
+ * macro on the card; `system_prompt`, `post_history_instructions` and the depth
+ * prompt are instructions written for the model rather than text for the reader,
+ * and translating an instruction is a good way to stop it working.
  */
 export type SectionGroup = 'name' | 'core' | 'notes' | 'directives' | 'greetings' | 'lore';
 
-const DIRECTIVE_FIELDS = new Set<string>(['system_prompt', 'post_history_instructions']);
+const DIRECTIVES = new Set(['system_prompt', 'post_history_instructions', 'depth_prompt']);
 
 export function sectionGroup(path: string): SectionGroup {
   if (path === 'name') return 'name';
   if (path === 'creator_notes') return 'notes';
-  if (DIRECTIVE_FIELDS.has(path)) return 'directives';
+  if (DIRECTIVES.has(path)) return 'directives';
   if (path.startsWith('greeting:')) return 'greetings';
   if (path.startsWith('lore:')) return 'lore';
   return 'core';
 }
 
-export interface GlossaryReadiness {
-  terms: number;
-  /** Terms with a translation, or deliberately kept in the source language. */
-  decided: number;
-  undecided: number;
-  /** Lorebook entries carrying keys at all. */
-  entriesWithKeys: number;
-  /** Of those, how many the glossary can currently supply a translated key for. */
-  entriesCovered: number;
-}
-
 /**
- * Whether the glossary is in a state where translating would actually use it.
+ * Somebody, or some pass, has said what to do with this term.
  *
- * `entriesCovered` is the number that matters: a lorebook key matches against
- * what the reader types, so an entry translated without one keeps only its
- * source-language keys and stops firing — silently.
+ * 保留原文 is a decision like any other. Asked about in several places and
+ * answered from the translation alone in one of them, it kept being undone.
  */
-export function glossaryReadiness(fields: CardFields, terms: GlossaryTerm[]): GlossaryReadiness {
-  const decided = terms.filter((term) => term.keepOriginal || term.target.trim() !== '').length;
-  const entries = fields.character_book?.entries ?? [];
-  const withKeys = entries.filter((entry) => (entry.keys?.length ?? 0) > 0);
-
-  return {
-    terms: terms.length,
-    decided,
-    undecided: terms.length - decided,
-    entriesWithKeys: withKeys.length,
-    entriesCovered: withKeys.filter(
-      (entry) => translatedKeysFor(entry.keys, terms).length > 0,
-    ).length,
-  };
-}
+export const isDecided = (term: GlossaryTerm): boolean =>
+  term.keepOriginal || term.target.trim() !== '';
 
 // ---------------------------------------------------------------------------
 // Seeding
@@ -237,39 +247,42 @@ function seed(source: string, origin: TermOrigin, kind: GlossaryTerm['kind']): G
  * they are not part of its world.
  */
 export function seedTerms(fields: CardFields): GlossaryTerm[] {
-  const seen = new Set<string>();
-  const terms: GlossaryTerm[] = [];
+  const names = [fields.name, fields.nickname ?? '']
+    .filter(isName)
+    .map((name) => seed(name.trim(), 'name', 'person'));
+  return distinct([...names, ...(fields.character_book?.entries ?? []).flatMap(seedEntry)]);
+}
 
-  const add = (raw: string, origin: TermOrigin, kind: GlossaryTerm['kind']) => {
-    const source = raw.trim();
-    if (source === '' || isMacro(source) || !hasLetters(source)) return;
-    if (seen.has(fold(source))) return;
-    seen.add(fold(source));
-    terms.push(seed(source, origin, kind));
-  };
+/** What one lorebook entry contributes: its keys, except the ones that are patterns. */
+export function seedEntry(entry: LorebookEntry): GlossaryTerm[] {
+  const keys = [...entry.keys, ...(entry.secondary_keys ?? [])]
+    // Only a key that is genuinely a pattern is skipped, not every key on an
+    // entry whose regex flag happens to be set.
+    .filter((key) => isName(key) && !isSlashed(key) && !(entry.use_regex && looksLikeRegex(key)))
+    .map((key) => seed(key.trim(), 'lore-key', 'other'));
+  return distinct(keys);
+}
 
-  add(fields.name, 'name', 'person');
-  if (fields.nickname) add(fields.nickname, 'name', 'person');
+/** Whether a word can name something, as against an instruction to the engine or a bare number. */
+export const isName = (text: string): boolean =>
+  text.trim() !== '' && !isMacro(text) && !isTag(text) && hasLetters(text);
 
-  for (const entry of fields.character_book?.entries ?? []) {
-    for (const key of [...entry.keys, ...(entry.secondary_keys ?? [])]) {
-      // Only a key that is genuinely a pattern is skipped, not every key on an
-      // entry whose regex flag happens to be set.
-      if (entry.use_regex && looksLikeRegex(key)) continue;
-      add(key, 'lore-key', 'other');
-    }
+/** The first of each source, in order. */
+function distinct(terms: GlossaryTerm[]): GlossaryTerm[] {
+  const bySource = new Map<string, GlossaryTerm>();
+  for (const term of terms) {
+    if (!bySource.has(fold(term.source))) bySource.set(fold(term.source), term);
   }
-
-  return terms;
+  return [...bySource.values()];
 }
 
 // ---------------------------------------------------------------------------
 // Occurrences
 // ---------------------------------------------------------------------------
 
-function countIn(text: string, term: GlossaryTerm): number {
+function countIn(text: string, forms: string[]): number {
   let count = 0;
-  for (const form of formsOf(term)) {
+  for (const form of forms) {
     count += text.match(matcher(form))?.length ?? 0;
   }
   return count;
@@ -284,8 +297,8 @@ const SNIPPET_WIDTH = 70;
  * This is the single most useful thing that can be said about a seeded term
  * and it was being thrown away. Every key `seedTerms` takes arrives with kind
  * `other`, so the listing said nothing but the word itself and seventy
- * characters of surrounding prose — and a bare `church` was duly translated as
- * a building on a card whose entry is called *Church of the Eternal Light*.
+ * characters of surrounding prose — and a bare `clocks` was duly translated as
+ * the objects on a card whose entry is called *Guild of the Patient Clocks*.
  * Naming the entry settles what the word is before any rule has to.
  */
 export function entryTitles(fields: CardFields): Map<string, string> {
@@ -298,8 +311,8 @@ export function entryTitles(fields: CardFields): Map<string, string> {
       const folded = fold(key.trim());
       if (folded === '') continue;
       // A key on several entries names none of them, so it is dropped rather
-      // than attributed to whichever happened to come first. `cathedral` keys
-      // both the Order and the Cathedral on a real card.
+      // than attributed to whichever happened to come first. Real cards do
+      // key a group and the building it meets in with the same word.
       const first = seen.get(folded);
       seen.set(folded, first === undefined || first === title ? title : null);
     }
@@ -342,22 +355,35 @@ export function entryPaths(fields: CardFields): Map<string, string> {
  * which settles nothing, while the entry it keys says what the word is in its
  * opening line. Falls back to the first occurrence, since a term need not key
  * anything.
+ *
+ * A word of its own comes before a part of one, or `Kael` is explained by a line
+ * about `Kaelen`. A plural is still the word: `parasite` is as often as not told
+ * of in an entry that only says `parasites`.
  */
-export function snippetFor(sections: CardSection[], source: string, preferPath?: string): string {
-  const needle = fold(source);
+export function snippetFor(
+  sections: CardSection[],
+  term: GlossaryTerm,
+  preferPath?: string,
+): string {
   const preferred = sections.find((section) => section.path === preferPath);
   const ordered = preferred ? [preferred, ...sections.filter((s) => s !== preferred)] : sections;
+  const word = formsOf(term).map((form) => matcher(form, '(?:e?s)?'));
+  const part = [new RegExp(escapeRegex(term.source), 'giu')];
 
-  for (const section of ordered) {
-    const at = fold(section.text).indexOf(needle);
-    if (at === -1) continue;
-    const start = Math.max(0, at - SNIPPET_WIDTH);
-    const end = Math.min(section.text.length, at + source.length + SNIPPET_WIDTH);
-    const body = section.text.slice(start, end).replace(/\s+/g, ' ').trim();
-    return `${start > 0 ? '…' : ''}${body}${end < section.text.length ? '…' : ''}`;
+  for (const looks of [word, part]) {
+    for (const { text } of ordered) {
+      const [found] = looks.flatMap((look) => [...text.matchAll(look)].slice(0, 1));
+      if (found) return around(text, found.index, found[0].length);
+    }
   }
-
   return '';
+}
+
+function around(text: string, at: number, length: number): string {
+  const start = Math.max(0, at - SNIPPET_WIDTH);
+  const end = Math.min(text.length, at + length + SNIPPET_WIDTH);
+  const body = text.slice(start, end).replace(/\s+/g, ' ').trim();
+  return `${start > 0 ? '…' : ''}${body}${end < text.length ? '…' : ''}`;
 }
 
 /**
@@ -369,12 +395,14 @@ export function scanUsage(fields: CardFields, terms: GlossaryTerm[]): TermUsage[
   const sections = cardSections(fields);
   const titles = entryTitles(fields);
   const paths = entryPaths(fields);
+  const taken = sourcesOf(terms);
 
   return terms.map((term) => {
+    const forms = formsOf(term, taken);
     const hits: { path: string; label: string; count: number }[] = [];
     let total = 0;
     for (const section of sections) {
-      const count = countIn(section.text, term);
+      const count = countIn(section.text, forms);
       if (count > 0) {
         hits.push({ path: section.path, label: section.label, count });
         total += count;
@@ -385,7 +413,7 @@ export function scanUsage(fields: CardFields, terms: GlossaryTerm[]): TermUsage[
       hits,
       total,
       entryTitle: titles.get(fold(term.source)),
-      snippet: snippetFor(sections, term.source, paths.get(fold(term.source))) || undefined,
+      snippet: snippetFor(sections, term, paths.get(fold(term.source))) || undefined,
     };
   });
 }
@@ -398,7 +426,8 @@ export function scanUsage(fields: CardFields, terms: GlossaryTerm[]): TermUsage[
  * tokens and gives the model more chances to misapply something.
  */
 export function termsInText(text: string, terms: GlossaryTerm[]): GlossaryTerm[] {
-  return terms.filter((term) => formsOf(term).some((form) => matcher(form).test(text)));
+  const taken = sourcesOf(terms);
+  return terms.filter((term) => formsOf(term, taken).some((form) => matcher(form).test(text)));
 }
 
 // ---------------------------------------------------------------------------
@@ -429,11 +458,12 @@ function combine(base: GlossaryTerm, incoming: GlossaryTerm): GlossaryTerm {
   }
 
   // A locked term is the whole point of locking: nothing may rewrite it. An
-  // undecided one has nothing to protect, so any translation is an improvement.
+  // undecided one has nothing to protect, so any decision is an improvement —
+  // and one nobody has decided is never an improvement on anything.
   const keepBase =
     base.locked ||
-    (base.target.trim() !== '' &&
-      (incoming.target.trim() === '' || AUTHORITY[incoming.origin] <= AUTHORITY[base.origin]));
+    !isDecided(incoming) ||
+    (isDecided(base) && AUTHORITY[incoming.origin] <= AUTHORITY[base.origin]);
 
   const winner = keepBase ? base : incoming;
 
@@ -458,9 +488,22 @@ export function mergeTerms(base: GlossaryTerm[], incoming: GlossaryTerm[]): Glos
     return term;
   });
 
-  for (const term of incoming) {
-    if (term.source.trim() === '') continue;
-    const at = index.get(fold(term.source));
+  for (const found of incoming) {
+    if (found.source.trim() === '') continue;
+    const at = index.get(fold(found.source));
+
+    // One word, one term. A blank for what is already another way of writing
+    // something here adds a row and no information, and so does the reverse.
+    const listed = () =>
+      merged.some((term) => formsOf(term).some((form) => fold(form) === fold(found.source)));
+    if (at === undefined && !isDecided(found) && listed()) continue;
+    const term = {
+      ...found,
+      aliases: found.aliases.filter(
+        (alias) => !index.has(fold(alias)) && !isHalfOf(alias, found.source),
+      ),
+    };
+
     if (at === undefined) {
       index.set(fold(term.source), merged.length);
       merged.push(term);
@@ -486,33 +529,32 @@ export interface ScriptSlip {
 /**
  * Translations somebody typed a simplified character into.
  *
- * `checkTranslation` has always inspected the model's prose, but a translation
- * decided here was never inspected at all — and this is the more damaging place
- * for a wrong character to land. A term is pinned into every prompt that touches
- * it and appended to the lorebook keys, so one simplified character in a 譯名 is
- * reproduced everywhere the term occurs; the check downstream then blames the
- * model for it, in every section, every run.
+ * The most damaging place for a wrong character to land. A term is pinned into
+ * every prompt that touches it and appended to the lorebook keys, so one slip in
+ * a 譯名 is reproduced everywhere the term occurs.
  *
- * The table is the one `checkTranslation` already uses, exceptions and all, so
- * this adds no new false alarms — only a new place to look for the ones that
- * table already catches. A term kept in the source language is skipped, since
+ * A name the model chose is put right before it is stored, so what is left here
+ * was typed, imported, or decided before that was so. Those are reported and not
+ * rewritten: it is somebody's own decision, and 轉繁 leaves it alone in the prose
+ * for the same reason. A term kept in the source language is skipped, since
  * whatever it is written in, it is not a translation.
  */
 export function simplifiedTargets(terms: GlossaryTerm[], targetLang: string): ScriptSlip[] {
   if (!wantsTraditional(targetLang)) return [];
 
-  const table = simplifiedTable();
   const slips: ScriptSlip[] = [];
 
   for (const term of terms) {
     const target = term.target.trim();
     if (target === '' || term.keepOriginal) continue;
 
-    const found = [...new Set([...target])]
-      .filter((char) => table.has(char))
-      .map((had) => ({ had, wanted: table.get(had)! }));
-
-    if (found.length > 0) slips.push({ source: term.source, target, found });
+    const found = new Map(toTraditional(target).changed.map((c) => [c.had, c.wanted]));
+    if (found.size === 0) continue;
+    slips.push({
+      source: term.source,
+      target,
+      found: [...found].map(([had, wanted]) => ({ had, wanted })),
+    });
   }
 
   return slips;
@@ -563,17 +605,6 @@ export function unappliedTerms(
 // ---------------------------------------------------------------------------
 
 /**
- * The translated keys to append to a lorebook entry.
- *
- * This is what the glossary is for. A lorebook key matches against what the
- * user types, so on a translated card the key has to be the term as it appears
- * in the translated text — not an independently translated guess. Taking both
- * from the same glossary is the only thing that guarantees they agree.
- *
- * Original keys are never replaced, only added to: the source-language term
- * still has to match for anyone reading the card in the original.
- */
-/**
  * The keys the glossary has no term for at all.
  *
  * Deliberately not "the keys `translatedKeysFor` returned nothing for". A key
@@ -602,10 +633,48 @@ export function keysWithoutTerms(keys: string[], terms: GlossaryTerm[]): string[
   return orphans;
 }
 
+/**
+ * The names to settle before this section can be translated.
+ *
+ * Two kinds: terms already in the glossary that nobody has decided and this
+ * section uses, and keys of its own the glossary has never heard of. Locked
+ * terms are left out even when blank, because locking one says hands off.
+ */
+export function namesToSettle(
+  text: string,
+  entry: LorebookEntry | undefined,
+  terms: GlossaryTerm[],
+): GlossaryTerm[] {
+  const seeds = entry ? seedEntry(entry) : [];
+  const keys = new Set(seeds.map((seeded) => fold(seeded.source)));
+  const unknown = new Set(keysWithoutTerms(seeds.map((seeded) => seeded.source), terms));
+
+  const open = terms.filter((term) => !term.locked && !isDecided(term));
+  const used = new Set(termsInText(text, terms));
+  const taken = sourcesOf(terms);
+
+  return [
+    ...open.filter((term) => used.has(term) || formsOf(term, taken).some((form) => keys.has(fold(form)))),
+    ...seeds.filter((seeded) => unknown.has(seeded.source)),
+  ];
+}
+
+/**
+ * The translated keys to append to a lorebook entry.
+ *
+ * This is what the glossary is for. A lorebook key matches against what the
+ * user types, so on a translated card the key has to be the term as it appears
+ * in the translated text — not an independently translated guess. Taking both
+ * from the same glossary is the only thing that guarantees they agree.
+ *
+ * Original keys are never replaced, only added to: the source-language term
+ * still has to match for anyone reading the card in the original.
+ */
 export function translatedKeysFor(keys: string[], terms: GlossaryTerm[]): string[] {
   const byForm = new Map<string, GlossaryTerm>();
+  const taken = sourcesOf(terms);
   for (const term of terms) {
-    for (const form of formsOf(term)) byForm.set(fold(form), term);
+    for (const form of formsOf(term, taken)) byForm.set(fold(form), term);
   }
 
   const existing = new Set(keys.map((key) => fold(key.trim())));

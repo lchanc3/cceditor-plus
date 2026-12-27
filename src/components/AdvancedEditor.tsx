@@ -1,8 +1,13 @@
 import { Plus, X } from 'lucide-react';
 import { useState } from 'react';
 
-import type { CardFields } from '../card';
-import { splitKeys } from '../state/cardStore';
+import { CardFields, depthPromptOf } from '../card';
+import { EditableField, splitKeys } from '../state/cardStore';
+import type { SectionId } from '../state/sections';
+import { SectionPane } from './SectionPane';
+import type { SectionControls } from './ui';
+
+type Extensions = CardFields['extensions'];
 
 /**
  * The V2/V3 fields the old editor had no UI for at all. They were preserved on
@@ -10,40 +15,55 @@ import { splitKeys } from '../state/cardStore';
  */
 export function AdvancedEditor({
   fields,
+  controls,
   onChange,
+  onEditExtensions,
+  onAddDepthPrompt,
+  onAddLorebook,
 }: {
   fields: CardFields;
-  onChange: <K extends keyof CardFields>(key: K, value: CardFields[K]) => void;
+  controls: (id: SectionId) => SectionControls;
+  onChange: <K extends EditableField>(key: K, value: CardFields[K]) => void;
+  /** What the raw box was changed to, and what it said when the change began. */
+  onEditExtensions: (from: Extensions, to: Extensions) => void;
+  onAddDepthPrompt: () => void;
+  onAddLorebook: () => void;
 }) {
   return (
-    <div className="space-y-7">
-      <section className="space-y-2">
-        <label className="label" htmlFor="system-prompt">
-          系統提示詞 (system_prompt)
-        </label>
-        <p className="text-xs text-dim">會覆蓋前端的預設主提示詞。留空表示不覆蓋。</p>
-        <textarea
-          id="system-prompt"
-          rows={5}
-          className="field resize-y leading-relaxed"
-          value={fields.system_prompt}
-          onChange={(event) => onChange('system_prompt', event.target.value)}
-        />
-      </section>
+    <div className="space-y-8">
+      <h2 className="text-xl font-medium lg:text-[1.375rem]">進階</h2>
 
-      <section className="space-y-2">
-        <label className="label" htmlFor="post-history">
-          歷史後指令 (post_history_instructions)
-        </label>
-        <p className="text-xs text-dim">插入在對話歷史之後，通常用來強化角色一致性（Jailbreak 欄位）。</p>
-        <textarea
-          id="post-history"
-          rows={5}
-          className="field resize-y leading-relaxed"
-          value={fields.post_history_instructions}
-          onChange={(event) => onChange('post_history_instructions', event.target.value)}
-        />
-      </section>
+      <SectionPane
+        id="system-prompt"
+        title="系統提示"
+        placeholder="會覆蓋前端的預設主提示詞。留空表示不覆蓋。"
+        value={fields.system_prompt}
+        controls={controls('system_prompt')}
+        onChange={(value) => onChange('system_prompt', value)}
+      />
+
+      <SectionPane
+        id="post-history"
+        title="歷史後指示"
+        placeholder="插入在對話歷史之後，通常用來強化角色一致性（Jailbreak 欄位）。"
+        value={fields.post_history_instructions}
+        controls={controls('post_history_instructions')}
+        onChange={(value) => onChange('post_history_instructions', value)}
+      />
+
+      {/* With one on the card these have a tab of their own, and this is how to get one. */}
+      <Missing
+        there={depthPromptOf(fields).prompt.trim() !== ''}
+        label="深度指令"
+        hint="聊天時插進對話、影響角色反應的指令。"
+        onAdd={onAddDepthPrompt}
+      />
+      <Missing
+        there={(fields.character_book?.entries.length ?? 0) > 0}
+        label="世界書"
+        hint="對話提到關鍵字時才帶進去的設定。"
+        onAdd={onAddLorebook}
+      />
 
       <section className="space-y-3">
         <span className="label">群組專用開場白（V3）</span>
@@ -67,7 +87,7 @@ export function AdvancedEditor({
                   fields.group_only_greetings.filter((_, i) => i !== index),
                 )
               }
-              className="btn-quiet self-start hover:text-red-400"
+              className="btn-quiet self-start px-2 text-dim"
               aria-label="移除"
             >
               <X className="size-4" />
@@ -94,14 +114,37 @@ export function AdvancedEditor({
       <section className="space-y-2">
         <span className="label">擴充欄位 (extensions)</span>
         <p className="text-xs text-dim">
-          前端專屬設定，例如 talkativeness、depth_prompt。內容原樣保留，除非你在這裡改動。
+          前端專屬設定，例如 talkativeness。內容原樣保留，除非你在這裡改動。
         </p>
-        <JsonField
-          value={fields.extensions}
-          onChange={(value) => onChange('extensions', value)}
-        />
+        <JsonField value={fields.extensions} onEdit={onEditExtensions} />
       </section>
     </div>
+  );
+}
+
+function Missing({
+  there,
+  label,
+  hint,
+  onAdd,
+}: {
+  there: boolean;
+  label: string;
+  hint: string;
+  onAdd: () => void;
+}) {
+  if (there) return null;
+  return (
+    <section className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <span className="label mb-0">{label}</span>
+        <p className="text-xs text-dim">{hint}</p>
+      </div>
+      <button onClick={onAdd} className="btn-ghost">
+        <Plus className="size-4" />
+        新增{label}
+      </button>
+    </section>
   );
 }
 
@@ -133,12 +176,12 @@ function ListField({
       <ul className="space-y-1.5">
         {values.map((value, index) => (
           <li key={index} className="flex items-center gap-2 text-sm">
-            <span className="min-w-0 flex-1 truncate rounded border border-line bg-field px-3 py-2">
+            <span className="min-w-0 flex-1 truncate rounded-md bg-page px-3 py-2">
               {value}
             </span>
             <button
               onClick={() => onChange(values.filter((_, i) => i !== index))}
-              className="btn-quiet hover:text-red-400"
+              className="btn-quiet px-2 text-dim"
               aria-label="移除"
             >
               <X className="size-4" />
@@ -172,12 +215,13 @@ function ListField({
 /** Edits a raw JSON object, refusing to commit anything that will not parse. */
 function JsonField({
   value,
-  onChange,
+  onEdit,
 }: {
-  value: Record<string, unknown>;
-  onChange: (value: Record<string, unknown>) => void;
+  value: Extensions;
+  onEdit: (from: Extensions, to: Extensions) => void;
 }) {
-  const [text, setText] = useState(() => JSON.stringify(value, null, 2));
+  /** What is being typed, and what it started from. Null while the card is what shows. */
+  const [draft, setDraft] = useState<{ text: string; from: Extensions } | null>(null);
   const [error, setError] = useState('');
 
   return (
@@ -186,23 +230,25 @@ function JsonField({
         rows={8}
         spellCheck={false}
         className="field resize-y font-mono text-sm leading-relaxed"
-        value={text}
-        onChange={(event) => setText(event.target.value)}
+        value={draft?.text ?? JSON.stringify(value, null, 2)}
+        onChange={(event) => setDraft({ text: event.target.value, from: draft?.from ?? value })}
         onBlur={() => {
+          if (!draft) return;
           try {
-            const parsed = JSON.parse(text || '{}');
+            const parsed = JSON.parse(draft.text || '{}');
             if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
               setError('必須是一個 JSON 物件。');
               return;
             }
             setError('');
-            onChange(parsed as Record<string, unknown>);
+            setDraft(null);
+            onEdit(draft.from, parsed as Extensions);
           } catch (parseError) {
             setError(`JSON 格式錯誤：${(parseError as Error).message}`);
           }
         }}
       />
-      {error && <p className="text-xs text-red-400">{error}</p>}
+      {error && <p className="text-xs text-danger">{error}</p>}
     </div>
   );
 }
