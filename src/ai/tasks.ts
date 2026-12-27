@@ -11,7 +11,14 @@
  */
 
 import type { CardFields } from '../card';
-import { GlossaryTerm, cardSections, isDecided, parseSectionPath, termsInText } from '../glossary';
+import {
+  GlossaryTerm,
+  cardSections,
+  flawOf,
+  isDecided,
+  parseSectionPath,
+  termsInText,
+} from '../glossary';
 import { AskOptions, REFUSAL, chatText } from './ask';
 import { Provider, ProviderError } from './types';
 
@@ -234,8 +241,9 @@ function refusedToTranslate(source: string, output: string): boolean {
  *
  * The source goes over fenced in `"""`, and a model that answers in the shape of
  * what it was given hands that fence back around the translation. Both come off
- * here, and only as a matched pair: a lone `"""` is left where the reader can
- * see it, since nothing tells it apart from punctuation the text opens with.
+ * here. Half a fence comes off as well when it has a line to itself, unless the
+ * source has one of its own. A `"""` in front of the text is left where the reader
+ * can see it, since nothing tells it apart from punctuation the text opens with.
  */
 const WRAPPERS = [/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/, /^"""\r?\n?([\s\S]*?)\r?\n?"""$/];
 
@@ -247,7 +255,7 @@ const WRAPPERS = [/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/, /^"""\r?\n?([\s\S]*?)\
  * off, and one that is not recognised is written into the card as its
  * translation.
  */
-export function cleanOutput(text: string): string {
+export function cleanOutput(text: string, source: string): string {
   let out = text.trim();
 
   // Twice, since one pass leaves the inner half of a nested pair behind. An
@@ -262,7 +270,8 @@ export function cleanOutput(text: string): string {
     if (out === before) break;
   }
 
-  return out;
+  if (source.includes('"""')) return out;
+  return out.replace(/^"""\r?\n|\r?\n"""$/g, '').trim();
 }
 
 export async function translateText(
@@ -276,22 +285,26 @@ export async function translateText(
   // do it and quietly send the whole glossary with every field.
   const pinned = options.glossary ? termsInText(content, options.glossary) : [];
 
-  const text = await chatText(
+  return chatText(
     provider,
     [
       { role: 'system', content: systemPrompt(options, pinned) },
       { role: 'user', content: `待翻譯內容：\n"""\n${content}\n"""` },
     ],
     options,
-    content,
+    {
+      source: content,
+      read: (reply) => {
+        const translated = cleanOutput(reply, content);
+        if (refusedToTranslate(content, translated)) {
+          throw new ProviderError(`模型拒絕翻譯這一段，回覆的是：${translated.slice(0, 80)}`, {
+            retryable: false,
+            filtered: true,
+          });
+        }
+        return translated;
+      },
+      flawOf: (translated) => flawOf(content, translated, options),
+    },
   );
-  const translated = cleanOutput(text);
-  if (refusedToTranslate(content, translated)) {
-    throw new ProviderError(`模型拒絕翻譯這一段，回覆的是：${translated.slice(0, 80)}`, {
-      retryable: false,
-      filtered: true,
-    });
-  }
-
-  return translated;
 }

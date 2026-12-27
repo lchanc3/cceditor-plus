@@ -90,10 +90,10 @@ export async function describeCast(
     ],
     // Reading, not writing: there is one right answer to who is older.
     { ...options, temperature: 0.1 },
-    card,
+    { source: card },
   );
 
-  const answer = cleanOutput(reply);
+  const answer = cleanOutput(reply, card);
   if (REFUSAL.test(answer)) {
     throw new ProviderError(`模型拒絕整理人物關係，回覆的是：${answer.slice(0, 80)}`, {
       retryable: false,

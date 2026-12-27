@@ -325,7 +325,7 @@ export function createTranslationFlow(
         section: sectionContext(fields, path),
         signal: job.controller.signal,
       });
-      outcome = judge(source, answer, { targetLang, glossary });
+      outcome = judge(source, answer, { targetLang, glossary, cast });
     } catch (error) {
       outcome = failure(error);
     }

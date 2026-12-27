@@ -144,21 +144,47 @@ function withoutReasoning(text: string, source = ''): string {
   return /^"""[\s\S]*(?<!""")$/.test(answer) ? answer.slice(3).trim() : answer;
 }
 
-/** `source` is the text being worked on, for telling its own tags from the model's. */
-export function chatText(
+interface Reading {
+  /** The text being worked on, for telling its own tags from the model's. */
+  source: string;
+  /** Takes the answer out of the reply, or throws when there is none in it. */
+  read?: (reply: string) => string;
+  /** How spoiled an answer is. Anything above 0 is worth asking again for. */
+  flawOf?: (answer: string) => number;
+}
+
+/**
+ * Ask for prose.
+ *
+ * A spoiled answer is asked for again, and the least spoiled one is handed over
+ * when none came out clean: half a translation that says so is more use than an
+ * error, and it is what the later attempts could not better.
+ */
+export async function chatText(
   provider: Provider,
   messages: ChatMessage[],
   options: AskOptions,
-  source: string,
+  { source, read = (reply) => reply, flawOf = () => 0 }: Reading,
 ): Promise<string> {
-  return withRetry(async () => {
-    const text = await provider.chat(messages, {
-      temperature: options.temperature ?? 0.3,
-      topP: 0.8,
-      signal: options.signal,
-    });
-    return withoutReasoning(text, source);
-  }, options);
+  let least = { answer: '', flaw: Infinity };
+
+  try {
+    return await withRetry(async () => {
+      const reply = await provider.chat(messages, {
+        temperature: options.temperature ?? 0.3,
+        topP: 0.8,
+        signal: options.signal,
+      });
+      const answer = read(withoutReasoning(reply, source));
+      const flaw = flawOf(answer);
+      if (flaw === 0) return answer;
+      if (flaw < least.flaw) least = { answer, flaw };
+      throw new ProviderError('模型的回覆不完整。', { retryable: true });
+    }, options);
+  } catch (error) {
+    if (least.flaw === Infinity || (error as Error).name === 'AbortError') throw error;
+    return least.answer;
+  }
 }
 
 /**

@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { checkTranslation } from '../src/glossary';
+import { checkTranslation, createTerm } from '../src/glossary';
 
 const zhTW = { targetLang: '繁體中文' };
 const kinds = (source: string, translated: string, options = zhTW) =>
@@ -137,6 +137,46 @@ describe('edge cases', () => {
   });
 });
 
+describe('kana in a Chinese translation', () => {
+  const found = (source: string, translated: string, options: object = zhTW) =>
+    checkTranslation(source, translated, options).filter((issue) => /假名/.test(issue.message));
+
+  it('is a slip of the model, and is shown where it is', () => {
+    const [issue] = found('She locks her own tower.', '她鎖上自己的の高塔。');
+    expect(issue.message).toContain('己的の高塔');
+  });
+
+  it('is meant when the original has it, or a name in the glossary does', () => {
+    expect(found('She bought さくら tea. ヽ(^o^)ノ', '她買了さくら茶。ヽ(^o^)ノ')).toEqual([]);
+    const glossary = [createTerm({ source: 'Cherry Shop', target: '櫻の屋' })];
+    expect(found('The Cherry Shop.', '櫻の屋。', { ...zhTW, glossary })).toEqual([]);
+    expect(found('A book.', 'ほん', { targetLang: '日本語' })).toEqual([]);
+  });
+});
+
+describe('a sibling the wrong way round', () => {
+  const cast = 'Tamsin：女，30 歲，Rook 的姐姐。\nRook：男，27 歲，Tamsin 的弟弟。';
+  const found = (source: string, translated: string, options: object = { ...zhTW, cast }) =>
+    checkTranslation(source, translated, options).filter((issue) => issue.kind === 'kin');
+
+  it('is held against who is who', () => {
+    const [issue] = found('Rook left, but not his sister.', '魯克走了，留下他的妹妹。');
+    expect(issue.message).toContain('姐姐');
+    expect(issue.message).toContain('他的妹妹');
+    expect(found('Her brother waits.', '她的哥哥在等。')).toHaveLength(1);
+    expect(found('Rook left, but not his sister.', '魯克走了，留下他的姐姐。')).toEqual([]);
+    expect(found('His sister.', '他的妹妹。', { ...zhTW, cast: 'Tamsin：Rook 的姊姊。' })).toHaveLength(1);
+  });
+
+  it('is nothing to go by when the card has one of each, or says which', () => {
+    const both = `${cast}\nEllin：女，12 歲，Rook 的妹妹。`;
+    expect(found('His sister waits.', '他的妹妹在等。', { ...zhTW, cast: both })).toEqual([]);
+    expect(found('Fen has a little sister.', '芬有個妹妹。')).toEqual([]);
+    expect(found('「お兄ちゃん！」', '「哥哥！」')).toEqual([]);
+    expect(found('His sister waits.', '他的妹妹在等。', zhTW)).toEqual([]);
+  });
+});
+
 describe('untranslated check', () => {
   const prose =
     'The Grand Maiden Elder rules from Ashfall Keep, and has done so for nine ' +
@@ -160,6 +200,25 @@ describe('untranslated check', () => {
       'untranslated',
     );
     expect(kinds('{{char}}', '{{char}}')).not.toContain('untranslated');
+  });
+
+  it('catches one that went back to the original part of the way through', () => {
+    // A real reply: the first part in Chinese, then the rest as it was written,
+    // which left it a fifth Chinese and past the share alone.
+    const rest =
+      'Her brother keeps the gate, and has not spoken to her since the fire took the east wing. ' +
+      'She writes to him every winter and has yet to get an answer.';
+    const partly = `聖女長老自燼落堡統治，已歷九百年。如今在世的人裡，沒有誰記得她出生時的名字。${rest}`;
+    expect(kinds(`${prose} ${rest}`, partly)).toContain('untranslated');
+  });
+
+  it('does not take what is not prose for something left untranslated', () => {
+    const rule = 'color: red; margin: 0 auto; padding: 4px 8px; border: 1px solid black; display: grid;';
+    const panel = `<div class="panel wide dark"><style>.panel { ${rule} } .panel b { ${rule} }</style>`;
+    const translated = '聖女長老自燼落堡統治，已歷九百年。如今在世的人裡，沒有誰記得她出生時的名字。';
+    expect(kinds(`${panel}\n${prose}</div>`, `${panel}\n${translated}</div>`)).not.toContain(
+      'untranslated',
+    );
   });
 
   it('sees a partly translated section only in 中文', () => {

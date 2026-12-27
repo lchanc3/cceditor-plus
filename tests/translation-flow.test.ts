@@ -8,7 +8,7 @@
  * exactly which came first.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatMessage, Provider, ProviderError } from '../src/ai';
 import { CardModel, createEmptyCard, createEmptyLorebookEntry } from '../src/card';
@@ -790,6 +790,30 @@ describe('who is who', () => {
 
     await start('greeting:2');
     expect(ai.of('C').prompt).toContain('Kaelen 的妹妹');
+  });
+});
+
+describe('a translation that goes against who is who', () => {
+  afterEach(() => void vi.useRealTimers());
+
+  it('is asked for again, and says so in the report when that did not help', async () => {
+    const text = 'His sister waits.';
+    const { ai, start, flow, store, id } = open(greetings(text));
+    store.dispatch({ type: 'glossary.setCast', cast: 'Mira：女，Kaelen 的姐姐。' });
+    // Between one attempt and the next there is a wait.
+    vi.useFakeTimers();
+    void start('greeting:0');
+    await vi.runAllTimersAsync();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      void ai.of(text).answer('他的妹妹在等。');
+      await vi.runAllTimersAsync();
+    }
+
+    expect(ai.requests).toHaveLength(3);
+    expect(flow.snapshot().results[id('greeting:0')]).toMatchObject({
+      kind: 'doubtful',
+      issues: [{ kind: 'kin' }],
+    });
   });
 });
 

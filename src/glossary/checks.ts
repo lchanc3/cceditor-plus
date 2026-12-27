@@ -15,9 +15,11 @@
  * is made, 轉繁, lives in `traditional.ts` and is reported on from here.
  */
 
+import type { GlossaryTerm } from './storage';
 import type { CharacterChange, Conversion, HeldCharacter } from './traditional';
 
-export type IssueKind = 'untranslated' | 'macro' | 'structure' | 'script' | 'encoding' | 'note';
+export type IssueKind =
+  | 'untranslated' | 'macro' | 'structure' | 'script' | 'encoding' | 'note' | 'kin';
 
 export interface TranslationIssue {
   kind: IssueKind;
@@ -34,6 +36,14 @@ const MACRO = /\{\{[^{}\n]{1,40}\}\}|<START>/gi;
 
 /** What a decoder leaves behind when the bytes for a character never arrived. */
 const REPLACEMENT = '\uFFFD';
+
+/** What was decided before the translation, which it is held against. */
+interface Settled {
+  targetLang?: string;
+  glossary?: GlossaryTerm[];
+  /** Who is who. */
+  cast?: string;
+}
 
 const NOTE_PATTERNS: { re: RegExp; message: string }[] = [
   {
@@ -92,6 +102,96 @@ const MIN_PROSE_LETTERS = 20;
  * and the lowest real translation still came in at 65% Han.
  */
 const MIN_SHARE_LETTERS = 120;
+
+/** What a machine reads, which comes back as it was because it should. */
+const NOT_PROSE =
+  /```[\s\S]*?(?:```|$)|<(style|script)\b[\s\S]*?(?:<\/\1>|$)|<\/?[\p{L}!][^<>]{0,300}>|\{\{[^{}\n]{1,40}\}\}|https?:\/\/\S+/giu;
+
+/** Long enough that a translation does not arrive at the same words by itself. */
+const RUN = 6;
+const MIN_RUNS = 12;
+
+/**
+ * Above this share of it in the original wording, a section was not finished.
+ * Of fourteen real replies thirteen kept none of it and the other kept half.
+ */
+const VERBATIM_CEILING = 1 / 3;
+
+function runsOf(text: string): Set<string> {
+  const words = text.replace(NOT_PROSE, ' ').toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+  const runs = new Set<string>();
+  for (let at = 0; at + RUN <= words.length; at++) runs.add(words.slice(at, at + RUN).join(' '));
+  return runs;
+}
+
+/** How much of the original is still there word for word, from 0 to 1. */
+function verbatimShare(source: string, translated: string): number {
+  const runs = runsOf(source);
+  if (runs.size < MIN_RUNS) return 0;
+  const kept = runsOf(translated);
+  return [...runs].filter((run) => kept.has(run)).length / runs.size;
+}
+
+const KANA = /[\u3041-\u3096\u30a1-\u30fa]/gu;
+
+/**
+ * Kana in a Chinese translation that neither the original nor a settled name
+ * has: 「自己的の高塔」. Some models drift into Japanese for a character or two.
+ */
+function strayKana(source: string, translated: string, { targetLang, glossary }: Settled): number[] {
+  if (!wantsHan(targetLang ?? '')) return [];
+  const meant = source + (glossary ?? []).map((term) => term.target).join('');
+  return [...translated.matchAll(KANA)]
+    .filter(([kana]) => !meant.includes(kana))
+    .map((match) => match.index);
+}
+
+/** Each word for a sibling, its opposite, and the English that asks for it outright. */
+const SIBLINGS = [
+  { word: /妹妹/, opposite: /姐姐|姊姊/, asked: /\b(?:younger|little|baby|kid)\s+sis/i },
+  { word: /姐姐|姊姊/, opposite: /妹妹/, asked: /\b(?:older|elder|big)\s+sis/i },
+  { word: /弟弟/, opposite: /哥哥/, asked: /\b(?:younger|little|baby|kid)\s+bro/i },
+  { word: /哥哥/, opposite: /弟弟/, asked: /\b(?:older|elder|big)\s+bro/i },
+];
+
+/** The words that leave it open. Other languages mostly say which one it is. */
+const SIBLING = /\b(?:sis(?:ters?)?|bro(?:thers?)?|siblings?)\b/i;
+
+/**
+ * Siblings the translation has the wrong way round, as who is who tells it.
+ *
+ * Only where that has the one and never the other: a card with an older sister
+ * and a younger one gives nothing to hold a translation against.
+ */
+function wrongSiblings(source: string, translated: string, { targetLang, cast }: Settled) {
+  if (!cast || !wantsHan(targetLang ?? '') || !SIBLING.test(source)) return [];
+  return SIBLINGS.flatMap(({ word, opposite, asked }) => {
+    const settled = opposite.exec(cast)?.[0];
+    const at = translated.search(word);
+    if (!settled || at === -1 || word.test(cast) || asked.test(source)) return [];
+    return [{ settled, found: wordAround(translated, at) }];
+  });
+}
+
+const lostCharacters = (source: string, translated: string): number =>
+  Math.max(0, countOf(translated, REPLACEMENT) - countOf(source, REPLACEMENT));
+
+/**
+ * How spoiled a reply is, in the ways that asking the same thing again puts
+ * right: 0 when it is fine, more the worse it is.
+ *
+ * Only what is certain. A macro too many is worth a look and nothing else, and
+ * paying for a whole section again over one would be a poor trade.
+ */
+export function flawOf(source: string, translated: string, settled: Settled): number {
+  const { targetLang = '' } = settled;
+  if (wantsHan(targetLang) && verbatimShare(source, translated) > VERBATIM_CEILING) return 2;
+  const slips =
+    lostCharacters(source, translated) +
+    strayKana(source, translated, settled).length +
+    wrongSiblings(source, translated, settled).length;
+  return slips > 0 ? 1 : 0;
+}
 
 /** Macros are substituted rather than translated, so they are not prose. */
 function proseLetters(source: string): number {
@@ -171,7 +271,7 @@ export function checkConversion(conversion: Conversion): TranslationIssue[] {
 export function checkTranslation(
   source: string,
   translated: string,
-  options: { targetLang?: string } = {},
+  options: Settled = {},
 ): TranslationIssue[] {
   const issues: TranslationIssue[] = [];
   if (translated.trim() === '') return issues;
@@ -190,7 +290,13 @@ export function checkTranslation(
     const latin = (translated.match(LATIN) ?? []).length;
     const share = han + latin === 0 ? 1 : han / (han + latin);
 
-    if (share < HAN_SHARE_FLOOR) {
+    const left = verbatimShare(source, translated);
+    if (left > VERBATIM_CEILING) {
+      issues.push({
+        kind: 'untranslated',
+        message: `大約 ${Math.round(left * 100)}% 還是原文，模型沒有把這一段翻完。`,
+      });
+    } else if (share < HAN_SHARE_FLOOR) {
       issues.push({
         kind: 'untranslated',
         message: `譯文只有 ${Math.round(share * 100)}% 是中文，其餘仍是原文——這一段大概只有標題被翻到。`,
@@ -248,6 +354,19 @@ export function checkTranslation(
   // source, which is why this reports rather than repairs — and why the source's
   // own are subtracted, so a card that arrived damaged is not blamed on the
   // translation.
+  for (const { settled, found } of wrongSiblings(source, translated, options)) {
+    issues.push({
+      kind: 'kin',
+      message: `人物關係寫的是「${settled}」，譯文卻出現「${found}」，請確認是不是長幼弄反了。`,
+    });
+  }
+
+  const kana = strayKana(source, translated, options);
+  if (kana.length > 0) {
+    const words = kana.map((at) => wordAround(translated, at));
+    issues.push({ kind: 'script', message: `譯文裡混進了日文假名：${listed([...new Set(words)])}` });
+  }
+
   const lostBefore = countOf(source, REPLACEMENT);
   const lostAfter = countOf(translated, REPLACEMENT);
   if (lostAfter > lostBefore) {

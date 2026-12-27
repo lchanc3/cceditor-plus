@@ -258,6 +258,15 @@ describe('the wrapper the model hands back', () => {
     expect(await translate('```\n"""\n譯文\n"""\n```')).toBe('譯文');
   });
 
+  it('takes off half a fence too, on a line of its own the source never had', async () => {
+    expect(await translate('第一行\n第二行\n"""')).toBe('第一行\n第二行');
+    expect(await translate('"""\n第一行\n第二行')).toBe('第一行\n第二行');
+
+    const { provider } = fake('他說：\n"""');
+    const own = await translateText(provider, 'He said:\n"""', { targetLang: '繁體中文' });
+    expect(own).toBe('他說：\n"""');
+  });
+
   it('leaves a """ that only opens, which is not a wrapper', async () => {
     // Nothing tells a half-wrapper apart from punctuation the text opens with,
     // so it stays where whoever reads the card can see it.
@@ -342,6 +351,47 @@ describe('reasoning the endpoint left in the reply', () => {
     const reply = '{"terms":[{"s":"Draft"}]}</think>{"terms":[{"s":"Tamsin"}]}';
     const found = await extractTerms(fake(reply).provider, card({ description: source }), options);
     expect(found.map((t) => t.source)).toEqual(['Tamsin']);
+  });
+});
+
+describe('an answer not worth keeping', () => {
+  const prose =
+    'Tamsin keeps the tower above the harbour, and has not slept a whole night since the bell ' +
+    'was taken down. Her brother brings her bread on market days and never stays for supper.';
+  const good = '塔姆辛看守港口上方的高塔，自從鐘被取下後，她沒睡過一夜好覺。弟弟在市集日替她送麵包，從不留下來吃晚飯。';
+  const broken = good.replace('麵', '\uFFFD');
+  const half = `塔姆辛看守港口上方的高塔。${prose}`;
+  const translate = async (...replies: string[]) => {
+    const { provider, calls } = fake(...replies);
+    vi.useFakeTimers();
+    const done = translateText(provider, prose, { targetLang: '繁體中文' });
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    return { text: await done, asked: calls.length };
+  };
+
+  it('is asked for again, whether left in English or with a character lost', async () => {
+    expect(await translate(half, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(prose, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(broken, good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(good.replace('的高塔', '的の高塔'), good)).toEqual({ text: good, asked: 2 });
+    expect(await translate(good)).toEqual({ text: good, asked: 1 });
+  });
+
+  it('is asked for again when it has the older sister as the younger', async () => {
+    const { provider, calls } = fake('他的妹妹在等。', '他的姐姐在等。');
+    vi.useFakeTimers();
+    const cast = 'Tamsin：女，Rook 的姐姐。';
+    const done = translateText(provider, 'His sister waits.', { targetLang: '繁體中文', cast });
+    await vi.runAllTimersAsync();
+    expect(await done).toBe('他的姐姐在等。');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('is better than none, and the least bad of them is kept', async () => {
+    expect(await translate(broken, half, half)).toEqual({ text: broken, asked: 3 });
+    expect(await translate(half, broken, half)).toEqual({ text: broken, asked: 3 });
+    expect(await translate(broken, '很抱歉，我無法翻譯這段內容。')).toEqual({ text: broken, asked: 2 });
   });
 });
 

@@ -50,7 +50,7 @@ export function describeError(error: unknown): string {
 export function judge(
   source: string,
   answer: string,
-  { targetLang, glossary }: { targetLang: string; glossary?: GlossaryTerm[] },
+  { targetLang, glossary, cast }: { targetLang: string; glossary?: GlossaryTerm[]; cast?: string },
 ): Outcome {
   // Before anything is converted: a simplified original handed back would
   // otherwise come out traditional, and look like a translation.
@@ -63,7 +63,7 @@ export function judge(
   const converted = conversion?.changed.length ?? 0;
 
   const issues = [
-    ...checkTranslation(source, text, { targetLang }),
+    ...checkTranslation(source, text, { targetLang, glossary, cast }),
     ...(conversion ? checkConversion(conversion) : []),
   ];
   return issues.length > 0
