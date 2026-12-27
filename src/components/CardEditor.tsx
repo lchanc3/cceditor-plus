@@ -23,6 +23,8 @@ import {
 import { AdvancedEditor } from './AdvancedEditor';
 import { BasicEditor } from './BasicEditor';
 import { CardColumn, CardFacts, CardStrip } from './CardIdentity';
+import { CastDialog } from './CastDialog';
+import { NO_CAST } from './CastField';
 import { DepthPromptEditor } from './DepthPromptEditor';
 import { ExportDialog } from './ExportDialog';
 import { Footer } from './Footer';
@@ -38,7 +40,7 @@ import { TranslateReport } from './TranslateReport';
 import { Banner, Mark, SectionButtons, SectionControls, markOf } from './ui';
 import { WholeCardButton } from './WholeCardButton';
 import type { Endpoint } from '../hooks/useEndpoint';
-import { useGlossaryTasks } from '../hooks/useGlossaryTasks';
+import { CAST_KEY, useGlossaryTasks } from '../hooks/useGlossaryTasks';
 import { useTranslationFlow } from '../hooks/useTranslationFlow';
 import { clearDraft, saveDraft } from '../lib/draft';
 import { downloadText } from '../lib/download';
@@ -61,7 +63,7 @@ import {
   readSection,
   sourceFor,
 } from '../state/sections';
-import { partsOf, underWay, waiting } from '../state/wholeCard';
+import { aboutPeople, partsOf, underWay, waiting } from '../state/wholeCard';
 
 /** The tabs that hold one plain field, and what to say while it is empty. */
 const PLAIN_TABS = {
@@ -87,6 +89,8 @@ const LEAVING = {
   work: '這張卡有還沒匯出的改動，換卡之後就找不回來了。要換嗎？',
   originals: '這張卡已經匯出了，但原文和上一版不在檔案裡，換卡之後就不能還原或接著翻。要換嗎？',
 };
+
+const REPLACE_CAST = 'AI 會重新整理一次，取代現在寫的人物關係。要繼續嗎？';
 
 /** Everything the glossary tab needs that is not task state. */
 type GlossaryPanel = Omit<
@@ -148,6 +152,10 @@ export function CardEditor({
   const [translateOpen, setTranslateOpen] = useState(false);
   /** The section whose edited translation is waiting to be told what to send. */
   const [asking, setAsking] = useState<SectionId | null>(null);
+  /** A translation held back until somebody has looked over who is who. */
+  const [held, setHeld] = useState<{ go: () => void } | null>(null);
+  /** Who is who has been asked, or passed over, so there is no call to bring it up again. */
+  const [castSettled, setCastSettled] = useState(false);
   /** Outcome of the last "apply glossary to lorebook keys" action. */
   const [keysNotice, setKeysNotice] = useState('');
 
@@ -210,6 +218,51 @@ export function CardEditor({
     [dispatch],
   );
 
+  /** The card as it was written, however much of it is translated by now. */
+  const written = useCallback(() => {
+    const now = store.getState();
+    return originals(now.model.fields, now);
+  }, [store]);
+
+  const { describe } = tasks;
+  const describeCast = useCallback(() => {
+    const before = store.getState().glossary.cast;
+    void describe(written(), (cast) => {
+      setCastSettled(true);
+      // Nothing found is no reason to drop what somebody wrote, and nor is an
+      // answer that arrives after they have started writing it themselves.
+      if (cast === '' || store.getState().glossary.cast !== before) return;
+      dispatch({ type: 'glossary.setCast', cast });
+    });
+  }, [describe, dispatch, store, written]);
+
+  /**
+   * Start a translation, or on a card's first, settle who is who before it.
+   *
+   * A wrong one would be wrong in every section, so it is worth a look before it
+   * is used and not after. Once there is one, or somebody has passed it over,
+   * translating is a single press again.
+   */
+  const begin = useCallback(
+    (ids: SectionId[], go: () => void) => {
+      const now = store.getState();
+      if (castSettled || now.glossary.cast.trim() !== '' || !aboutPeople(partsOf(now), ids)) {
+        go();
+        return;
+      }
+      setHeld({ go });
+      describeCast();
+    },
+    [castSettled, describeCast, store],
+  );
+
+  const release = () => {
+    tasks.cancel(CAST_KEY);
+    setCastSettled(true);
+    setHeld(null);
+    held?.go();
+  };
+
   /**
    * Translate one section from the button beside it.
    *
@@ -224,9 +277,9 @@ export function CardEditor({
       if (onCard === null) return;
 
       if (sourceFor(texts[id], onCard).edited) setAsking(id);
-      else flow.translate(id);
+      else begin([id], () => flow.translate(id));
     },
-    [flow, store],
+    [begin, flow, store],
   );
 
   const allParts = useMemo(() => partsOf(state), [state]);
@@ -262,18 +315,16 @@ export function CardEditor({
 
   const glossary = state.glossary.glossary;
 
-  const usage = useMemo(() => scanUsage(model.fields, glossary), [model.fields, glossary]);
+  /** Counted in the original: once a section is translated, its terms are no longer in it. */
+  const usage = useMemo(
+    () => scanUsage(originals(state.model.fields, state), glossary),
+    [state, glossary],
+  );
   const conflicts = useMemo(() => duplicateTargets(glossary), [glossary]);
   const scriptSlips = useMemo(
     () => simplifiedTargets(glossary, settings.targetLang),
     [glossary, settings.targetLang],
   );
-
-  /** The passes read the card as it was written, however much is translated by now. */
-  const written = useCallback(() => {
-    const now = store.getState();
-    return originals(now.model.fields, now);
-  }, [store]);
 
   // `glossary.merge` applies the precedence rules, so neither of these can do
   // more than fill blanks: a name somebody already settled stays as it is.
@@ -532,7 +583,7 @@ export function CardEditor({
             {report && report.sections.length > 0 && (
               <TranslateReport
                 {...report}
-                onRetry={flow.translateAll}
+                onRetry={(ids) => begin(ids, () => flow.translateAll(ids))}
                 onDismiss={flow.dismissReport}
                 onJump={(id) => {
                   const path = pathOf(state.ids, id);
@@ -593,6 +644,16 @@ export function CardEditor({
                     dispatch({ type: 'glossary.addTerm', term: createTerm({ source }) }),
                   onRemove: (index) => dispatch({ type: 'glossary.removeTerm', index }),
                   onClear: () => dispatch({ type: 'glossary.clear' }),
+                  onCast: (cast) => dispatch({ type: 'glossary.setCast', cast }),
+                  onDescribeCast: () => {
+                    const written = state.glossary.cast.trim() !== '';
+                    if (written && !window.confirm(REPLACE_CAST)) return;
+                    describeCast();
+                  },
+                  castNotice:
+                    castSettled && tasks.status[CAST_KEY] === 'done' && state.glossary.cast === ''
+                      ? NO_CAST
+                      : '',
                   onStyleNotes: (notes) => dispatch({ type: 'glossary.setStyleNotes', notes }),
                   onImport: importGlossary,
                   onExport: exportGlossary,
@@ -638,7 +699,7 @@ export function CardEditor({
         onClose={() => setTranslateOpen(false)}
         onStart={(ids) => {
           setTranslateOpen(false);
-          flow.translateAll(ids);
+          begin(ids, () => flow.translateAll(ids));
         }}
         onOpenGlossary={() => {
           setTranslateOpen(false);
@@ -651,7 +712,21 @@ export function CardEditor({
         onClose={() => setAsking(null)}
         onChoose={(from) => {
           setAsking(null);
-          if (asking !== null) flow.translate(asking, from);
+          if (asking !== null) begin([asking], () => flow.translate(asking, from));
+        }}
+      />
+
+      <CastDialog
+        open={held !== null}
+        cast={state.glossary.cast}
+        status={tasks.status[CAST_KEY]}
+        error={tasks.errors[CAST_KEY]}
+        onChange={(cast) => dispatch({ type: 'glossary.setCast', cast })}
+        onAsk={describeCast}
+        onStart={release}
+        onClose={() => {
+          tasks.cancel(CAST_KEY);
+          setHeld(null);
         }}
       />
 

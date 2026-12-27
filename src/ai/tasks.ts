@@ -24,6 +24,8 @@ export interface TranslateOptions extends AskOptions {
   glossary?: GlossaryTerm[];
   /** Register, pronouns, forms of address — what the glossary cannot pin down. */
   styleNotes?: string;
+  /** Who is who, as somebody has settled it. Goes along with every section. */
+  cast?: string;
   /** Who the card is about, so a section translated alone knows whose world it is. */
   card?: CardContext;
   /** What this particular section is. */
@@ -126,6 +128,12 @@ ${lines.join('\n')}
 - 未列在表中的專有名詞，依你的判斷翻譯，但同一段內必須前後一致。`;
 }
 
+/** Settled by a person, so it outranks whatever the model makes of the text. */
+const castBlock = (cast: string | undefined): string =>
+  cast?.trim()
+    ? `\n\n【人物關係 — 性別、長幼與稱謂一律照這裡，不要翻譯或輸出這一段】\n${cast.trim()}`
+    : '';
+
 const styleBlock = (notes: string | undefined): string =>
   notes?.trim() ? `\n\n【文風要求】\n${notes.trim()}` : '';
 
@@ -167,7 +175,7 @@ const systemPrompt = (options: TranslateOptions, pinned: GlossaryTerm[]) =>
 4. 絕不輸出任何解釋、開場白或是結尾語（例如：「這是一份翻譯...」）。
 5. 只允許輸出純粹的翻譯內容。
 6. ${nameRule(options.targetLang)}${characterRule(options)}。
-7. 待翻譯內容以 """ 標示首尾，那是分隔符而非內容，輸出時不可保留。${contextBlock(options.card, options.section)}${styleBlock(options.styleNotes)}${glossaryBlock(pinned)}`;
+7. 待翻譯內容以 """ 標示首尾，那是分隔符而非內容，輸出時不可保留。${contextBlock(options.card, options.section)}${castBlock(options.cast)}${styleBlock(options.styleNotes)}${glossaryBlock(pinned)}`;
 
 /**
  * Whether a translation is really a refusal.
@@ -239,7 +247,7 @@ const WRAPPERS = [/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/, /^"""\r?\n?([\s\S]*?)\
  * off, and one that is not recognised is written into the card as its
  * translation.
  */
-function cleanOutput(text: string): string {
+export function cleanOutput(text: string): string {
   let out = text.trim();
 
   // Twice, since one pass leaves the inner half of a nested pair behind. An
@@ -275,6 +283,7 @@ export async function translateText(
       { role: 'user', content: `待翻譯內容：\n"""\n${content}\n"""` },
     ],
     options,
+    content,
   );
   const translated = cleanOutput(text);
   if (refusedToTranslate(content, translated)) {

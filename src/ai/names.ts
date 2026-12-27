@@ -20,6 +20,7 @@ import {
   entryTitles,
   isDecided,
   isName,
+  sectionGroup,
   snippetFor,
   termsInText,
   toTraditional,
@@ -329,12 +330,13 @@ const EXTRACT_BATCH_CHARS = 4000;
 const EXTRACT_PROMPT = `你是一位協助翻譯的術語整理員。請從以下角色卡內容中，找出所有需要統一譯名的專有名詞。
 
 【算專有名詞】人名、地名、組織與勢力、稱謂與頭銜、專屬物品、專屬概念或設定用語。
-【不算】一般名詞與形容詞、日常詞彙、{{char}} 與 {{user}} 等巨集、<START> 等標記。
+【不算】一般名詞與形容詞、日常詞彙、{{char}} 與 {{user}} 等巨集、<START> 等標記、網站名稱與網址、卡片作者或上傳者的帳號。
 
 【規則】
 1. s 必須逐字取自原文，不要翻譯，也不要更動大小寫。
 2. 同一個詞的其他寫法（縮寫、加冠詞、複數）放進 a，不要拆成多筆。
-3. 找不到任何專有名詞時回傳 {"terms":[]}。
+3. 「A & B」這種合稱裡的每個名字各自列一筆，不要放進 a。
+4. 找不到任何專有名詞時回傳 {"terms":[]}。
 
 【輸出格式】只輸出 JSON，不要有任何說明文字：
 {"terms":[{"s":"原文詞","k":"person|place|org|item|title|concept|other","a":["其他寫法"]}]}`;
@@ -367,6 +369,9 @@ function batchSections(sections: CardSection[], limit: number): CardSection[][] 
  * Runs before any translation, so the names are agreed once instead of being
  * re-invented per field. Pair the result with `seedTerms`, which supplies the
  * lorebook keys for free — this pass only has to find what those missed.
+ *
+ * The creator's notes are left out. They never reach the conversation, and the
+ * names in them are of sites and accounts rather than of anything in the story.
  */
 export function extractTerms(
   provider: Provider,
@@ -375,7 +380,10 @@ export function extractTerms(
 ): Promise<GlossaryTerm[]> {
   return askInBatches(
     provider,
-    batchSections(cardSections(fields), EXTRACT_BATCH_CHARS),
+    batchSections(
+      cardSections(fields).filter(({ path }) => sectionGroup(path) !== 'notes'),
+      EXTRACT_BATCH_CHARS,
+    ),
     {
       doing: '抽取專有名詞',
       list: 'terms',

@@ -11,7 +11,7 @@ import { createEmptyCard, createEmptyLorebookEntry } from '../src/card';
 import type { SectionGroup } from '../src/glossary';
 import { CardStore, createCardStore, openCard } from '../src/state/cardStore';
 import { idAt } from '../src/state/sections';
-import { choose, partsOf, underWay, waiting } from '../src/state/wholeCard';
+import { aboutPeople, choose, partsOf, underWay, waiting } from '../src/state/wholeCard';
 
 const EVERY: Record<SectionGroup, boolean> = {
   name: true, core: true, notes: true, directives: true, greetings: true, lore: true,
@@ -113,6 +113,20 @@ describe('choosing', () => {
     const { parts, at } = worked();
     const groups = { ...EVERY, name: false, core: false, greetings: false };
     expect(choose(parts, { groups, translated: true, touched: true })).toEqual([at('lore:0')]);
+  });
+});
+
+describe('what has people in it', () => {
+  it('is anything but the name and the notes about the card', () => {
+    const store = open();
+    store.dispatch({ type: 'setField', key: 'creator_notes', value: 'My first card.' });
+    const parts = partsOf(store.getState());
+    const about = (...paths: string[]) => aboutPeople(parts, paths.map((path) => id(store, path)));
+
+    expect(about('name', 'creator_notes')).toBe(false);
+    for (const path of ['description', 'greeting:0', 'lore:0']) {
+      expect(about('name', path)).toBe(true);
+    }
   });
 });
 

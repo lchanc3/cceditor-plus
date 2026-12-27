@@ -14,6 +14,7 @@ export { createRateGate } from './ask';
 export type { RateGate } from './ask';
 export { cardContext, sectionContext, translateText } from './tasks';
 export type { CardContext, SectionContext, TranslateOptions } from './tasks';
+export { describeCast } from './cast';
 export { decideTranslations, extractTerms, reviewTranslations } from './names';
 export type { NameOptions, TermReview } from './names';
 export * from './json';

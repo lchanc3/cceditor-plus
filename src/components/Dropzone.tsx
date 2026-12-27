@@ -74,7 +74,7 @@ export function Dropzone({
       </div>
 
       <p className="text-center text-sm text-dim">
-        只有按下翻譯時，那一段文字才會送到你自己設定的 AI 服務。
+        只有按下翻譯或 AI 的按鈕時，卡片的文字才會送到你自己設定的 AI 服務。
       </p>
     </div>
   );

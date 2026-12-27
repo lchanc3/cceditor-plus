@@ -1,6 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
-import { decideTranslations, describeError, extractTerms, reviewTranslations } from '../ai';
+import {
+  decideTranslations,
+  describeCast,
+  describeError,
+  extractTerms,
+  reviewTranslations,
+} from '../ai';
 import type { NameOptions, TermReview } from '../ai';
 import type { CardFields } from '../card';
 import type { GlossaryTerm } from '../glossary';
@@ -17,9 +23,10 @@ export interface TaskProgress {
 export const EXTRACT_KEY = 'glossary:extract';
 export const DECIDE_KEY = 'glossary:decide';
 export const REVIEW_KEY = 'glossary:review';
+export const CAST_KEY = 'glossary:cast';
 
 /**
- * The three passes started by hand from the 詞彙 tab, each with its own state.
+ * What is asked about the card rather than for a translation, each with its own state.
  *
  * They end with the card. A scan of one must not land its names on the next.
  */
@@ -102,11 +109,20 @@ export function useGlossaryTasks({ provider, gate }: Endpoint, targetLang: strin
     [provider, run],
   );
 
+  /** Work out who is who. Hands over an empty text when there is nobody to tell apart. */
+  const describe = useCallback(
+    (fields: CardFields, onFound: (cast: string) => void) =>
+      run<string>(CAST_KEY, ([cast]) => onFound(cast), async (options) =>
+        options.onFound?.([await describeCast(provider, fields, options)]),
+      ),
+    [provider, run],
+  );
+
   const cancel = useCallback((key: string) => {
     controllers.current.get(key)?.abort();
     controllers.current.delete(key);
     setStatus((prev) => ({ ...prev, [key]: 'idle' }));
   }, []);
 
-  return { status, errors, progress, extract, decide, review, cancel };
+  return { status, errors, progress, extract, decide, review, describe, cancel };
 }

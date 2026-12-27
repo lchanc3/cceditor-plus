@@ -282,6 +282,69 @@ describe('the wrapper the model hands back', () => {
   });
 });
 
+describe('reasoning the endpoint left in the reply', () => {
+  const draft = '塔姆辛守著鐘樓。\n她等著。';
+  const answer = '塔姆辛看守鐘樓。\n她在等。';
+  const source = 'Tamsin keeps the tower.\nShe waits.';
+  const translate = (reply: string, from = source) =>
+    translateText(fake(reply).provider, from, options);
+
+  it('keeps the answer and not the draft in front of it', async () => {
+    for (const reply of [
+      `<think>${draft}</think>\n${answer}`,
+      `${draft}\n</think>\n\n${answer}`,
+      `Let me think.\n</thinking>${answer}`,
+      `<think>One.</think>${draft}</think>${answer}`,
+    ]) {
+      expect(await translate(reply)).toBe(answer);
+    }
+  });
+
+  it('takes the fence off whichever way it was left around the tag', async () => {
+    // As a free model sent it: the draft fenced, the tag between two fences.
+    expect(await translate(`"""\n${draft}\n"""</think>"""\n${answer}\n"""`)).toBe(answer);
+    expect(await translate(`${draft}\n"""</think>"""\n${answer}`)).toBe(answer);
+  });
+
+  it('leaves the tags a card has of its own', async () => {
+    const own = 'Open with <think>a plan</think> and then speak.';
+    const kept = '先寫 <think>計畫</think> 再開口。';
+    expect(await translate(kept, own)).toBe(kept);
+    expect(await translate(`${kept}</think>${kept}`, own)).toBe(kept);
+    expect(await translate(`Hmm.</think>${kept}`, own)).toBe(kept);
+  });
+
+  it('asks again when the reasoning is all there is', async () => {
+    vi.useFakeTimers();
+    for (const reply of [`<think>${draft}</think>\n"""\n"""`, `<think>${draft}`]) {
+      const { provider, calls } = fake(reply, answer);
+      const asked = translateText(provider, source, options);
+      await vi.runAllTimersAsync();
+      expect(await asked).toBe(answer);
+      expect(calls).toHaveLength(2);
+    }
+  });
+
+  it('writes nothing when it never gets past the reasoning', async () => {
+    vi.useFakeTimers();
+    const failed = translate(`<think>${draft}`).catch((error) => error);
+    await vi.runAllTimersAsync();
+    expect(await failed).toBeInstanceOf(ProviderError);
+    expect((await failed).message).toContain('思考過程');
+  });
+
+  it('sees a refusal behind it', async () => {
+    const error = await translate('Not this one.</think>很抱歉，我無法翻譯這段內容。').catch((e) => e);
+    expect((error as ProviderError).filtered).toBe(true);
+  });
+
+  it('reads the list after it, not the one drafted in it', async () => {
+    const reply = '{"terms":[{"s":"Draft"}]}</think>{"terms":[{"s":"Tamsin"}]}';
+    const found = await extractTerms(fake(reply).provider, card({ description: source }), options);
+    expect(found.map((t) => t.source)).toEqual(['Tamsin']);
+  });
+});
+
 describe('extractTerms', () => {
   it('asks for JSON at a low temperature', async () => {
     const { provider, calls } = fake('{"terms":[]}');
@@ -312,6 +375,19 @@ describe('extractTerms', () => {
 
     expect(found.kind).toBe('other');
     expect(found.aliases).toEqual(['the Elder']);
+  });
+
+  it('does not read the creator notes, which credit people and sites outside the story', async () => {
+    const { provider, calls } = fake('{"terms":[]}');
+    const notes = 'Found on CardHarbour. Writer: ink_and_paper';
+    const fields = card({ description: 'Tamsin waits.', creator_notes: notes });
+    await extractTerms(provider, fields, options);
+    expect(user(calls[0])).toContain('Tamsin waits.');
+    expect(user(calls[0])).not.toContain('CardHarbour');
+
+    // Nothing else on the card, so nothing to ask about.
+    await extractTerms(provider, card({ creator_notes: notes }), options);
+    expect(calls).toHaveLength(1);
   });
 
   it('splits a long card into several requests and merges the results', async () => {

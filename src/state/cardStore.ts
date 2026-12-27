@@ -121,6 +121,7 @@ export type CardAction =
   | { type: 'glossary.patchTerm'; index: number; patch: Partial<GlossaryTerm> }
   | { type: 'glossary.removeTerm'; index: number }
   | { type: 'glossary.setStyleNotes'; notes: string }
+  | { type: 'glossary.setCast'; cast: string }
   | { type: 'glossary.setLangs'; sourceLang?: string; targetLang?: string }
   | { type: 'glossary.clear' }
   | { type: 'replaceImage'; bytes: Uint8Array }
@@ -367,10 +368,14 @@ export function reopenDraft({
   // Carried through the draft, so closing the tab after a bad run is not itself
   // the thing that makes it permanent.
   const { ids, texts } = restoreSections(model.fields, sections, reverts);
+  // The draft wrote the old name down. A bare card only has its glossary to work
+  // it out from, and that stops knowing once somebody deletes the term.
+  const originalName = texts.name?.source.trim() || card.originalName;
   return {
     ...card,
     ids,
-    texts: withOldName(texts, card.originalName, model.fields.name),
+    texts: withOldName(texts, originalName, model.fields.name),
+    originalName,
     dirty: true,
     exported,
   };
@@ -554,6 +559,9 @@ export function cardReducer(state: CardState, action: CardAction): CardState {
 
     case 'glossary.setStyleNotes':
       return withGlossary(state, { ...state.glossary, styleNotes: action.notes });
+
+    case 'glossary.setCast':
+      return withGlossary(state, { ...state.glossary, cast: action.cast });
 
     case 'glossary.setLangs':
       return withGlossary(state, {

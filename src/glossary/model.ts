@@ -129,9 +129,31 @@ function matcher(term: string, ending = ''): RegExp {
   return new RegExp(pattern, 'giu');
 }
 
-/** Every form that should resolve to this term. */
-const formsOf = (term: GlossaryTerm): string[] =>
-  [term.source, ...term.aliases].filter((form) => form.trim() !== '');
+/**
+ * `Tamsin & Rook` is two people, and either name on its own is one of them. A
+ * comma alone does not make a list, or `Tokyo, Japan` would be two places.
+ */
+const PAIRED = /[&＆+/×、]|\sand\s/;
+const isHalfOf = (word: string, pair: string): boolean =>
+  PAIRED.test(fold(pair)) &&
+  fold(pair)
+    .split(/[&＆+/×、,，]|\sand\s/)
+    .some((name) => name.trim() === fold(word.trim()));
+
+const sourcesOf = (terms: GlossaryTerm[]): Set<string> =>
+  new Set(terms.map((term) => fold(term.source.trim())));
+
+/**
+ * Every form that should resolve to this term. A word `taken` as the source of a
+ * term of its own is that one, whoever else lists it as an alias.
+ */
+const formsOf = (term: GlossaryTerm, taken?: Set<string>): string[] =>
+  [
+    term.source,
+    ...term.aliases.filter(
+      (alias) => !taken?.has(fold(alias.trim())) && !isHalfOf(alias, term.source),
+    ),
+  ].filter((form) => form.trim() !== '');
 
 // ---------------------------------------------------------------------------
 // Sections
@@ -258,9 +280,9 @@ function distinct(terms: GlossaryTerm[]): GlossaryTerm[] {
 // Occurrences
 // ---------------------------------------------------------------------------
 
-function countIn(text: string, term: GlossaryTerm): number {
+function countIn(text: string, forms: string[]): number {
   let count = 0;
-  for (const form of formsOf(term)) {
+  for (const form of forms) {
     count += text.match(matcher(form))?.length ?? 0;
   }
   return count;
@@ -373,12 +395,14 @@ export function scanUsage(fields: CardFields, terms: GlossaryTerm[]): TermUsage[
   const sections = cardSections(fields);
   const titles = entryTitles(fields);
   const paths = entryPaths(fields);
+  const taken = sourcesOf(terms);
 
   return terms.map((term) => {
+    const forms = formsOf(term, taken);
     const hits: { path: string; label: string; count: number }[] = [];
     let total = 0;
     for (const section of sections) {
-      const count = countIn(section.text, term);
+      const count = countIn(section.text, forms);
       if (count > 0) {
         hits.push({ path: section.path, label: section.label, count });
         total += count;
@@ -402,7 +426,8 @@ export function scanUsage(fields: CardFields, terms: GlossaryTerm[]): TermUsage[
  * tokens and gives the model more chances to misapply something.
  */
 export function termsInText(text: string, terms: GlossaryTerm[]): GlossaryTerm[] {
-  return terms.filter((term) => formsOf(term).some((form) => matcher(form).test(text)));
+  const taken = sourcesOf(terms);
+  return terms.filter((term) => formsOf(term, taken).some((form) => matcher(form).test(text)));
 }
 
 // ---------------------------------------------------------------------------
@@ -463,9 +488,22 @@ export function mergeTerms(base: GlossaryTerm[], incoming: GlossaryTerm[]): Glos
     return term;
   });
 
-  for (const term of incoming) {
-    if (term.source.trim() === '') continue;
-    const at = index.get(fold(term.source));
+  for (const found of incoming) {
+    if (found.source.trim() === '') continue;
+    const at = index.get(fold(found.source));
+
+    // One word, one term. A blank for what is already another way of writing
+    // something here adds a row and no information, and so does the reverse.
+    const listed = () =>
+      merged.some((term) => formsOf(term).some((form) => fold(form) === fold(found.source)));
+    if (at === undefined && !isDecided(found) && listed()) continue;
+    const term = {
+      ...found,
+      aliases: found.aliases.filter(
+        (alias) => !index.has(fold(alias)) && !isHalfOf(alias, found.source),
+      ),
+    };
+
     if (at === undefined) {
       index.set(fold(term.source), merged.length);
       merged.push(term);
@@ -612,10 +650,11 @@ export function namesToSettle(
   const unknown = new Set(keysWithoutTerms(seeds.map((seeded) => seeded.source), terms));
 
   const open = terms.filter((term) => !term.locked && !isDecided(term));
-  const used = new Set(termsInText(text, open));
+  const used = new Set(termsInText(text, terms));
+  const taken = sourcesOf(terms);
 
   return [
-    ...open.filter((term) => used.has(term) || formsOf(term).some((form) => keys.has(fold(form)))),
+    ...open.filter((term) => used.has(term) || formsOf(term, taken).some((form) => keys.has(fold(form)))),
     ...seeds.filter((seeded) => unknown.has(seeded.source)),
   ];
 }
@@ -633,8 +672,9 @@ export function namesToSettle(
  */
 export function translatedKeysFor(keys: string[], terms: GlossaryTerm[]): string[] {
   const byForm = new Map<string, GlossaryTerm>();
+  const taken = sourcesOf(terms);
   for (const term of terms) {
-    for (const form of formsOf(term)) byForm.set(fold(form), term);
+    for (const form of formsOf(term, taken)) byForm.set(fold(form), term);
   }
 
   const existing = new Set(keys.map((key) => fold(key.trim())));

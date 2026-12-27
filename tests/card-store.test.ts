@@ -255,6 +255,12 @@ describe('editing terms', () => {
     expect(terms(state).map((t) => t.source)).toEqual(['Grand Maiden Elder', 'Ashfall Keep']);
   });
 
+  it('keeps who is who on the card, and what is being typed as it is typed', () => {
+    const state = run(loaded(), { type: 'glossary.setCast', cast: 'Mira：女。\n' });
+    expect(onCard(state)?.cast).toBe('Mira：女。');
+    expect(state.glossary.cast).toBe('Mira：女。\n');
+  });
+
   it('keeps style notes and languages on the card', () => {
     const state = run(
       loaded(),
@@ -528,6 +534,17 @@ describe('renaming the character', () => {
       term: createTerm({ source: 'Kassia', target: '克茲雅', locked: true }),
     });
     expect(names(type(start, '凱茜'))).toEqual([['Kassia', '克茲雅']]);
+  });
+
+  it('still has the way back in a draft whose glossary no longer has the name', () => {
+    const renamed = type(loaded(named('Kassia')), '凱茜');
+    expect(names(renamed)).toEqual([['Kassia', '凱茜']]);
+    const { model, ids, texts } = run(renamed, { type: 'glossary.removeTerm', index: 0 });
+
+    const restored = reopenDraft({ model: model!, sections: { ids, texts } });
+    expect(restored.texts.name).toEqual({ source: 'Kassia' });
+    expect(run(restored, { type: 'section.revert', id: 'name' }).model!.fields.name).toBe('Kassia');
+    expect(names(type(restored, '凱西'))).toEqual([['Kassia', '凱西']]);
   });
 
   it('knows the old name again when the card or its draft is reopened', () => {

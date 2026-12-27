@@ -39,6 +39,13 @@ export const underWay = (parts: CardPart[]): boolean =>
 export const waiting = (parts: CardPart[]): SectionId[] =>
   choose(parts, { groups: BY_DEFAULT, translated: false, touched: false });
 
+/**
+ * Whether any of these has people in it, so that who they are to each other is
+ * worth settling first. A name is only a name, and the notes are about the card.
+ */
+export const aboutPeople = (parts: CardPart[], ids: SectionId[]): boolean =>
+  parts.some(({ id, group }) => ids.includes(id) && group !== 'name' && group !== 'notes');
+
 export interface Choice {
   groups: Readonly<Record<SectionGroup, boolean>>;
   /** Translate finished sections again. */

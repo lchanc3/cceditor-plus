@@ -414,6 +414,37 @@ describe('term matching', () => {
   });
 });
 
+describe('a word two terms lay claim to', () => {
+  // As cards saved before `mergeTerms` kept them apart still have it.
+  const own = term({ source: 'Tamsin', target: '塔姆辛' });
+  const wide = term({ source: 'Tamsin Vane', target: '塔姆辛·范恩', aliases: ['Tamsin'] });
+  const pair = term({ source: 'Tamsin & Rook', target: '塔姆辛與洛克', aliases: ['Tamsin', 'Rook'] });
+
+  it('belongs to the term it is the source of', () => {
+    const [first, second] = scanUsage(card({ description: 'Tamsin waits. Tamsin Vane.' }), [own, wide]);
+    expect([first.total, second.total]).toEqual([2, 1]);
+    expect(termsInText('Tamsin waits.', [own, wide])).toEqual([own]);
+    for (const terms of [[own, wide], [wide, own]]) {
+      expect(translatedKeysFor(['Tamsin'], terms)).toEqual(['塔姆辛']);
+    }
+  });
+
+  it('is still an alias while it has no term of its own', () => {
+    expect(termsInText('Tamsin waits.', [wide])).toEqual([wide]);
+  });
+
+  it('is never the pair it is half of', () => {
+    expect(termsInText('Rook waits.', [pair])).toEqual([]);
+    expect(unappliedTerms('Rook waits.', '洛克等著。', [pair])).toEqual([]);
+    expect(termsInText('Tamsin & Rook wait.', [pair])).toEqual([pair]);
+
+    const trio = term({ source: 'Tamsin, Rook and Fen', aliases: ['Tamsin', 'Fen'] });
+    expect(termsInText('Tamsin and Fen wait.', [trio])).toEqual([]);
+    const port = term({ source: 'Ellin, Northmark', aliases: ['Ellin'] });
+    expect(termsInText('Back to Ellin.', [port])).toEqual([port]);
+  });
+});
+
 describe('namesToSettle', () => {
   const [entry] = lore([{ keys: ['church', 'the blade', 'Baal'], content: '' }])!.entries;
 
@@ -485,6 +516,29 @@ describe('mergeTerms', () => {
     expect(mergeTerms([blank], [term({ source: 'Keep', origin: 'lore-key' })])[0].origin).toBe(
       'manual',
     );
+  });
+
+  it('lists a name once, under whichever term had it first', () => {
+    const vane = term({ source: 'Tamsin Vane', aliases: ['Tamsin'], origin: 'manual' });
+    expect(mergeTerms([vane], [term({ source: 'tamsin' })])).toEqual([vane]);
+    // One that has been decided says something the alias does not.
+    expect(mergeTerms([vane], [term({ source: 'Tamsin', target: '塔姆辛' })])).toHaveLength(2);
+
+    const tamsin = term({ source: 'Tamsin' });
+    const [, added] = mergeTerms([tamsin], [{ ...vane, aliases: ['Tamsin', 'Miss Vane'] }]);
+    expect(added.aliases).toEqual(['Miss Vane']);
+    const [, met] = mergeTerms([tamsin, { ...vane, aliases: [] }], [vane]);
+    expect(met.aliases).toEqual([]);
+  });
+
+  it('takes the names in a pair for names, not for other ways to write the pair', () => {
+    const pair = term({ source: 'Tamsin & Rook', aliases: ['Tamsin', 'Rook', 'the pair'] });
+    const merged = mergeTerms([], [pair, term({ source: 'Tamsin' }), term({ source: 'Rook' })]);
+    expect(merged.map((t) => [t.source, t.aliases])).toEqual([
+      ['Tamsin & Rook', ['the pair']],
+      ['Tamsin', []],
+      ['Rook', []],
+    ]);
   });
 
   it('unions aliases and keeps the more specific kind', () => {

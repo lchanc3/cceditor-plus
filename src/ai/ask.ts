@@ -102,20 +102,63 @@ async function withRetry<T>(run: () => Promise<T>, options: AskOptions): Promise
   throw lastError;
 }
 
+const THOUGHT = 'think|thinking|thought|reasoning';
+const THOUGHT_OPENS = new RegExp(`<(?:${THOUGHT})>`, 'gi');
+const THOUGHT_ENDS = new RegExp(`</(?:${THOUGHT})>`, 'gi');
+
+const countOf = (text: string, tag: RegExp): number => text.match(tag)?.length ?? 0;
+
+/**
+ * The answer, without the reasoning some endpoints leave in front of it.
+ *
+ * A reasoning model often drafts the whole answer before giving it, so what
+ * arrives is the text twice with a `</think>` between. The opening tag is
+ * usually missing, which makes the closing one the only mark to go by.
+ *
+ * `source` is what was asked about. A card can tell its character to think in
+ * tags, and those belong in the answer: it ends with as many as the source has,
+ * and only the one before them closes the model's own.
+ *
+ * Reasoning with nothing after it is a reply that was cut short, so it is thrown
+ * as something worth asking again. Reasoning that arrives with no tag at all
+ * cannot be told from an answer here.
+ */
+function withoutReasoning(text: string, source = ''): string {
+  const unanswered = () =>
+    new ProviderError('模型只回了思考過程，沒有給出結果。', { retryable: true });
+
+  const ends = [...text.matchAll(THOUGHT_ENDS)];
+  const own = countOf(source, THOUGHT_ENDS);
+  const last = ends[ends.length - 1 - own];
+
+  if (!last) {
+    const left = countOf(text, THOUGHT_OPENS) - ends.length;
+    const cutShort = left > countOf(source, THOUGHT_OPENS) - own;
+    if (cutShort && text.trimStart().search(THOUGHT_OPENS) === 0) throw unanswered();
+    return text;
+  }
+
+  const answer = text.slice(last.index + last[0].length).trim();
+  if (!/[\p{L}\p{N}]/u.test(answer)) throw unanswered();
+  // A fence that only opens was closing the draft, on the far side of the tag.
+  return /^"""[\s\S]*(?<!""")$/.test(answer) ? answer.slice(3).trim() : answer;
+}
+
+/** `source` is the text being worked on, for telling its own tags from the model's. */
 export function chatText(
   provider: Provider,
   messages: ChatMessage[],
   options: AskOptions,
+  source: string,
 ): Promise<string> {
-  return withRetry(
-    () =>
-      provider.chat(messages, {
-        temperature: options.temperature ?? 0.3,
-        topP: 0.8,
-        signal: options.signal,
-      }),
-    options,
-  );
+  return withRetry(async () => {
+    const text = await provider.chat(messages, {
+      temperature: options.temperature ?? 0.3,
+      topP: 0.8,
+      signal: options.signal,
+    });
+    return withoutReasoning(text, source);
+  }, options);
 }
 
 /**
@@ -133,13 +176,14 @@ export function chatJson<T>(
   doing: string,
 ): Promise<T[]> {
   return withRetry(async () => {
-    const text = await provider.chat(messages, {
+    const reply = await provider.chat(messages, {
       // Naming and extraction are recall tasks, not creative ones.
       temperature: 0.1,
       topP: 0.8,
       json: true,
       signal: options.signal,
     });
+    const text = withoutReasoning(reply);
     try {
       return parseJsonItems<T>(text, key, doing);
     } catch (error) {

@@ -59,6 +59,12 @@ export interface TranslationMeta {
    * drifting between sessions.
    */
   styleNotes: string;
+  /**
+   * Who is who: sex, age, who is the older, what they call each other. One person
+   * to a line, with names as the card spells them, since the glossary is what says
+   * how those are translated.
+   */
+  cast: string;
   /** Epoch seconds. Set by the caller, so this module stays deterministic. */
   updatedAt?: number;
   glossary: GlossaryTerm[];
@@ -83,7 +89,9 @@ interface StoredTerm {
 }
 
 /** Keys this module owns inside its namespace; anything else is carried through. */
-const OWNED_KEYS = new Set(['v', 'sourceLang', 'targetLang', 'styleNotes', 'updatedAt', 'glossary']);
+const OWNED_KEYS = new Set([
+  'v', 'sourceLang', 'targetLang', 'styleNotes', 'cast', 'updatedAt', 'glossary',
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -109,7 +117,7 @@ function cleanAliases(source: string, aliases: string[]): string[] {
 }
 
 export function createTranslationMeta(partial: Partial<TranslationMeta> = {}): TranslationMeta {
-  return { sourceLang: '', targetLang: '', styleNotes: '', glossary: [], ...partial };
+  return { sourceLang: '', targetLang: '', styleNotes: '', cast: '', glossary: [], ...partial };
 }
 
 /**
@@ -129,12 +137,14 @@ export function createTerm(partial: Partial<GlossaryTerm> & { source: string }):
 }
 
 /**
- * A block with no terms and no style notes says nothing, so it is not written at
+ * A block with no terms, no style notes and no cast says nothing, so it is not written at
  * all — the same reasoning that makes `serializeCard` drop an empty lorebook.
  */
 export function isEmptyTranslationMeta(meta: TranslationMeta): boolean {
   return (
-    meta.styleNotes.trim() === '' && meta.glossary.every((term) => term.source.trim() === '')
+    meta.styleNotes.trim() === '' &&
+    meta.cast.trim() === '' &&
+    meta.glossary.every((term) => term.source.trim() === '')
   );
 }
 
@@ -181,6 +191,7 @@ export function decodeTranslationMeta(stored: unknown): TranslationMeta | null {
     sourceLang: asText(stored.sourceLang),
     targetLang: asText(stored.targetLang),
     styleNotes: asText(stored.styleNotes),
+    cast: asText(stored.cast),
     glossary: readTerms(stored.glossary),
     ...(typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? { updatedAt } : {}),
   };
@@ -239,12 +250,14 @@ export function encodeTranslationMeta(meta: TranslationMeta): Record<string, unk
   const sourceLang = meta.sourceLang.trim();
   const targetLang = meta.targetLang.trim();
   const styleNotes = meta.styleNotes.trim();
+  const cast = meta.cast.trim();
 
   return {
     v: GLOSSARY_SCHEMA_VERSION,
     ...(sourceLang !== '' ? { sourceLang } : {}),
     ...(targetLang !== '' ? { targetLang } : {}),
     ...(styleNotes !== '' ? { styleNotes } : {}),
+    ...(cast !== '' ? { cast } : {}),
     ...(meta.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
     ...(glossary.length > 0 ? { glossary } : {}),
   };

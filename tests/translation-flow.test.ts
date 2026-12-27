@@ -779,6 +779,20 @@ describe('closing the card', () => {
   });
 });
 
+describe('who is who', () => {
+  it('goes along with every section, as it stood when they were started', async () => {
+    const { ai, start, store } = open(greetings('A', 'B', 'C'), { concurrency: 1 });
+    store.dispatch({ type: 'glossary.setCast', cast: 'Mira：女，Kaelen 的姐姐。' });
+    await start('greeting:0', 'greeting:1');
+    store.dispatch({ type: 'glossary.setCast', cast: 'Mira：女，Kaelen 的妹妹。' });
+    await ai.rest();
+    for (const text of ['A', 'B']) expect(ai.of(text).prompt).toContain('Kaelen 的姐姐');
+
+    await start('greeting:2');
+    expect(ai.of('C').prompt).toContain('Kaelen 的妹妹');
+  });
+});
+
 describe('watching it', () => {
   it('says what every section is doing', async () => {
     const { ai, start, flow, id } = open(card({ ...lore(CHURCH), alternate_greetings: ['A'] }));

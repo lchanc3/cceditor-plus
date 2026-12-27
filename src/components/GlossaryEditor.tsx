@@ -5,6 +5,7 @@ import type { TermReview } from '../ai';
 import type { GlossaryTerm, ScriptSlip, TermKind, TermUsage, TranslationMeta } from '../glossary';
 import { isDecided } from '../glossary';
 import {
+  CAST_KEY,
   DECIDE_KEY,
   EXTRACT_KEY,
   REVIEW_KEY,
@@ -12,6 +13,7 @@ import {
   TaskStatus,
 } from '../hooks/useGlossaryTasks';
 import { cn } from '../lib/utils';
+import { CastField } from './CastField';
 import { Banner, EmptyHint, TaskButton } from './ui';
 
 const KIND_LABELS: Record<TermKind, string> = {
@@ -57,6 +59,9 @@ export function GlossaryEditor({
   onRemove,
   onClear,
   onStyleNotes,
+  onCast,
+  onDescribeCast,
+  castNotice,
   onImport,
   onExport,
   onApplyKeys,
@@ -91,6 +96,10 @@ export function GlossaryEditor({
   onRemove: (index: number) => void;
   onClear: () => void;
   onStyleNotes: (notes: string) => void;
+  onCast: (cast: string) => void;
+  onDescribeCast: () => void;
+  /** Said when the card was read and there was nobody to tell apart. */
+  castNotice: string;
   onImport: (file: File) => void;
   onExport: () => void;
   /** Push the agreed translations into the lorebook keys, without retranslating. */
@@ -268,7 +277,7 @@ export function GlossaryEditor({
         )}
       </header>
 
-      {[EXTRACT_KEY, DECIDE_KEY, REVIEW_KEY].map(
+      {[EXTRACT_KEY, DECIDE_KEY, REVIEW_KEY, CAST_KEY].map(
         (key) => errors[key] && <Banner key={key} tone="error">{errors[key]}</Banner>,
       )}
 
@@ -302,6 +311,20 @@ export function GlossaryEditor({
           </div>
         </Banner>
       )}
+
+      <CastField
+        value={meta.cast}
+        onChange={onCast}
+        hint={castNotice || '性別、年齡、誰大誰小、怎麼互相稱呼。每次翻譯都會一起送給 AI；名字照原文寫。'}
+        action={
+          <TaskButton
+            status={status[CAST_KEY]}
+            onStart={onDescribeCast}
+            onCancel={() => onCancel(CAST_KEY)}
+            label="AI 整理"
+          />
+        }
+      />
 
       <div>
         <label className="label" htmlFor="style-notes">

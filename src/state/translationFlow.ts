@@ -87,6 +87,7 @@ export interface TranslationFlow {
 interface Terms {
   settings: FlowSettings;
   styleNotes: string;
+  cast: string;
   glossary: GlossaryTerm[];
 }
 
@@ -298,7 +299,7 @@ export function createTranslationFlow(
 
   async function translate(job: Job): Promise<void> {
     const state = store.getState();
-    const { settings: using, styleNotes, glossary } = job.terms;
+    const { settings: using, styleNotes, cast, glossary } = job.terms;
     const { provider, targetLang, temperature, gate } = using;
     const source = contentOf(state, job);
 
@@ -319,6 +320,7 @@ export function createTranslationFlow(
         gate,
         glossary,
         styleNotes,
+        cast,
         card: cardContext(fields, path),
         section: sectionContext(fields, path),
         signal: job.controller.signal,
@@ -431,6 +433,7 @@ export function createTranslationFlow(
       const terms: Terms = {
         settings: { ...settings() },
         styleNotes: state.glossary.styleNotes,
+        cast: state.glossary.cast,
         glossary: state.glossary.glossary,
       };
 
